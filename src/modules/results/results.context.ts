@@ -3,6 +3,7 @@ import type { assignmentRepository } from '../academics/assignment.repository';
 import type { enrolmentRepository } from '../academics/enrolment.repository';
 import type { sessionRepository, TermRecord } from '../academics/session.repository';
 import type { ArmRecord, structureRepository } from '../academics/structure.repository';
+import type { AssessmentService } from '../assessment/assessment.service';
 import { gradeFor, type AssessmentConfig } from '../settings/assessment';
 import type { studentRepository } from '../users/student.repository';
 import { averageOf, rankByTotal, round, totalOf, type Components } from './results.engine';
@@ -30,7 +31,7 @@ const RANK: Record<ScoreStatus, number> = { DRAFT: 0, SUBMITTED: 1, MODERATED: 2
 
 export interface ResultsContextDeps {
   scores: Pick<typeof scoreRepository, 'forArmTerm'>;
-  settings: { getAssessment(): Promise<AssessmentConfig> };
+  assessment: Pick<AssessmentService, 'configFor' | 'forArmTerm'>;
   sessions: Pick<typeof sessionRepository, 'findTerm'>;
   structure: Pick<typeof structureRepository, 'findArm' | 'subjectsByIds' | 'classesByIds'>;
   assignments: Pick<typeof assignmentRepository, 'subjectIdsOfArm'>;
@@ -55,9 +56,10 @@ export function createResultsContext(deps: ResultsContextDeps) {
   async function armTerm(armId: string, termId: string) {
     const [term, arm] = await Promise.all([deps.sessions.findTerm(termId), deps.structure.findArm(armId)]);
     if (!term || !arm) throw new AppError('NOT_FOUND');
+    // An arm with its own subject list (a department) uses it, even before any teacher is assigned. Otherwise: the subjects it has teachers for.
     const [studentIds, subjectIds] = await Promise.all([
       deps.enrolments.studentIdsInArms([armId], term.sessionId),
-      deps.assignments.subjectIdsOfArm(armId, term.sessionId),
+      arm.subjectIds.length > 0 ? Promise.resolve(arm.subjectIds) : deps.assignments.subjectIdsOfArm(armId, term.sessionId),
     ]);
     return { term, arm, studentIds, subjectIds };
   }
@@ -93,7 +95,9 @@ export function createResultsContext(deps: ResultsContextDeps) {
   /** Totals, grades and positions for a whole class in a term. Published scores keep the grade stamped at publish time. */
   async function compute(armId: string, termId: string): Promise<ArmTermResults> {
     const base = await armTerm(armId, termId);
-    const [config, docs] = await Promise.all([deps.settings.getAssessment(), deps.scores.forArmTerm(armId, termId)]);
+    const docs = await deps.scores.forArmTerm(armId, termId);
+    // A class that already has scores keeps the structure they were entered under, whatever the school has set up since.
+    const config = await deps.assessment.configFor({ classId: base.arm.classId, term: base.term, pinnedVersionId: docs.find((d) => d.configVersionId)?.configVersionId ?? null, hasScores: docs.length > 0 });
 
     const subjectIds = [...new Set([...base.subjectIds, ...docs.map((d) => d.subjectId)])];
     const studentIds = [...new Set([...base.studentIds, ...docs.map((d) => d.studentId)])];
@@ -134,7 +138,10 @@ export function createResultsContext(deps: ResultsContextDeps) {
     };
   }
 
-  return { armTerm, readiness, compute };
+  /** The assessment structure for one class in one term. */
+  const configFor = (armId: string, termId: string): Promise<AssessmentConfig> => deps.assessment.forArmTerm(armId, termId);
+
+  return { armTerm, readiness, compute, configFor };
 }
 
 export type ResultsContext = ReturnType<typeof createResultsContext>;

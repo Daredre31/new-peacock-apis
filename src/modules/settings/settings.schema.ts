@@ -3,18 +3,21 @@ import { PERMISSIONS, ROLES } from '../../config/constants';
 import type { OpenApiRegistry } from '../../openapi/registry';
 
 // ---- grading scale
-const component = z.object({
+export const component = z.object({
   key: z.string().regex(/^[A-Z][A-Z0-9]{0,7}$/, 'Use capital letters and digits, like CA1'),
   name: z.string().trim().min(2).max(30),
   max: z.number().int().min(1).max(100),
+  type: z.enum(['CA', 'EXAM']).optional(),
+  order: z.number().int().min(1).max(99).optional(),
+  enabled: z.boolean().optional(),
 });
-const band = z.object({
+export const band = z.object({
   grade: z.string().regex(/^[A-Z][A-Za-z0-9+-]{0,3}$/),
   min: z.number().int().min(0).max(100),
   remark: z.string().trim().min(1).max(30),
 });
 export const assessmentBody = z.object({
-  components: z.array(component).min(1).max(6),
+  components: z.array(component).min(1).max(12),
   bands: z.array(band).min(2).max(12),
 });
 export const setGradingScaleSchemas = { body: assessmentBody };

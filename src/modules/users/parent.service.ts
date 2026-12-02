@@ -28,6 +28,8 @@ export interface ParentServiceDeps {
   passwords: Pick<PasswordService, 'generateTemporaryPassword' | 'hashPassword'>;
   credentials: Pick<CredentialsService, 'issueInvite'>;
   tokens: Pick<TokenService, 'revokeAllSessions'>;
+  /** Deletes the stored profile picture of a removed account. */
+  purgePhoto?: (userId: string) => Promise<void>;
   audit: AuditPort;
 }
 
@@ -44,6 +46,7 @@ function toView(p: ParentRecord, user: UserRecord) {
     emailVerified: user.emailVerified,
     phone: user.phone,
     status: user.status,
+    photoUrl: user.photoUrl,
     mustChangePassword: user.mustChangePassword,
     lastLoginAt: user.lastLoginAt ? user.lastLoginAt.toISOString() : null,
     createdAt: user.createdAt.toISOString(),
@@ -150,6 +153,7 @@ export function createParentService(deps: ParentServiceDeps) {
         await parents.softDelete(userId, now, tx);
       });
       await tokens.revokeAllSessions(userId);
+      await deps.purgePhoto?.(userId);
       await log('DELETED', actor, ctx, userId, toView(parent, user), null);
     },
   };

@@ -14,6 +14,10 @@ export interface ClassArmDocument {
   name: string;
   /** Set in step 7 (teaching assignments). */
   classTeacherId?: Types.ObjectId | null;
+  /** What the arm is called on report cards, for example Science, Art or Commercial. The school decides the names. */
+  department?: string | null;
+  /** The subjects this arm studies, a subset of what its class offers. Empty: the arm takes whatever subjects it has teachers for. */
+  subjectIds?: Types.ObjectId[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -48,6 +52,12 @@ const armSchema = new mongoose.Schema<ClassArmDocument>(
     classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class', required: true },
     name: { type: String, required: true, trim: true, maxlength: 20 },
     classTeacherId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    department: { type: String, default: null, trim: true, maxlength: 40 },
+    subjectIds: {
+      type: [mongoose.Schema.Types.ObjectId],
+      default: [],
+      validate: { validator: (ids: unknown[]) => ids.length <= 60, message: 'Too many subjects' },
+    },
   },
   { timestamps: true, versionKey: false },
 );

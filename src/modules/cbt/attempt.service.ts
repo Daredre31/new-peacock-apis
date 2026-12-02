@@ -35,6 +35,8 @@ export interface AttemptServiceDeps {
   scheduler: ExamScheduler;
   retakes: Pick<typeof retakeRepository, 'usableFor' | 'usableForStudentExams' | 'consume'>;
   history: Pick<typeof attemptHistoryRepository, 'archive'>;
+  /** Called once an attempt has been graded, so its score can go to the score sheet. A failure never affects the student. */
+  onGraded?: (attemptId: string) => Promise<void>;
 }
 
 const round1 = (n: number): number => Math.round(n * 10) / 10;
@@ -100,6 +102,9 @@ export function createAttemptService(deps: AttemptServiceDeps) {
       return attempts.applyGrade(attemptId, gradeAttempt(keyed.filter((q) => given.has(q.id)), target.answers), session);
     });
     if (done) await scheduler.cancel(attemptId);
+    if (done?.graded && deps.onGraded) {
+      void deps.onGraded(attemptId).catch((err: unknown) => logger.warn({ err, attemptId }, 'could not record an exam score in the score sheet; releasing the results will'));
+    }
     return done;
   }
 

@@ -80,6 +80,9 @@ export function createAssignmentService(deps: AssignmentServiceDeps) {
       if (!parentClass?.subjectIds.includes(input.subjectId)) {
         throw fail('subjectId', 'This class does not offer that subject. Add it to the class first');
       }
+      if (arm.subjectIds.length > 0 && !arm.subjectIds.includes(input.subjectId)) {
+        throw fail('subjectId', 'This class arm does not study that subject. Add it to the arm first');
+      }
 
       const session = input.sessionId ? await sessions.findSession(input.sessionId) : await sessions.findCurrentSession();
       if (!session) throw fail('sessionId', input.sessionId ? 'Session not found' : 'There is no current session');

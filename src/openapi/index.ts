@@ -20,6 +20,8 @@ import { registerTaskOperations } from '../modules/tasks/task.schema';
 import { registerSettingsOperations } from '../modules/settings/settings.schema';
 import { registerLibraryOperations } from '../modules/library/library.schema';
 import { registerPromotionOperations } from '../modules/promotions/promotion.schema';
+import { registerAssessmentOperations } from '../modules/assessment/assessment.schema';
+import { registerUserPhotoOperations } from '../modules/users/photo.schema';
 import { registerResultsOperations } from '../modules/results/results.schema';
 import { registerCbtOperations } from '../modules/cbt/cbt.schema';
 import { registerTimetableOperations } from '../modules/timetable/timetable.schema';
@@ -53,6 +55,8 @@ export function createOperationRegistry(): OpenApiRegistry {
   registerAttendanceOperations(registry);
     registerTaskOperations(registry);
   registerSettingsOperations(registry);
+  registerAssessmentOperations(registry);
+  registerUserPhotoOperations(registry);
   registerResultsOperations(registry);
   registerPromotionOperations(registry);
   registerLibraryOperations(registry);

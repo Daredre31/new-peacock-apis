@@ -17,6 +17,7 @@ export interface UserRecord {
   mustChangePassword: boolean;
   readOnly: boolean;
   isLibrarian: boolean;
+  photoUrl: string | null;
   failedLoginCount: number;
   lockedUntil: Date | null;
   lastLoginAt: Date | null;
@@ -61,6 +62,7 @@ function toRecord(doc: Lean): UserRecord {
     mustChangePassword: doc.mustChangePassword,
     readOnly: doc.readOnly === true,
     isLibrarian: doc.isLibrarian === true,
+    photoUrl: doc.photoUrl ?? null,
     failedLoginCount: doc.failedLoginCount,
     lockedUntil: doc.lockedUntil ?? null,
     lastLoginAt: doc.lastLoginAt ?? null,
@@ -121,6 +123,13 @@ async function create(
 async function setReadOnly(id: string, readOnly: boolean, session?: ClientSession): Promise<boolean> {
   if (!OBJECT_ID.test(id)) return false;
   const result = await UserModel.updateOne({ _id: id, deletedAt: null }, { $set: { readOnly } }, session ? { session } : {});
+  return result.matchedCount > 0;
+}
+
+/** Sets or clears the profile picture. False means no active user has that id. */
+async function setPhoto(id: string, photoUrl: string | null): Promise<boolean> {
+  if (!OBJECT_ID.test(id)) return false;
+  const result = await UserModel.updateOne({ _id: id, deletedAt: null }, { $set: { photoUrl } });
   return result.matchedCount > 0;
 }
 
@@ -357,6 +366,7 @@ export const userRepository = {
   clearMustChangePasswordForRole,
   findById,
   setReadOnly,
+  setPhoto,
   setLibrarian,
   listLibrarians,
   findAuth,

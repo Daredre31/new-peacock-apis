@@ -1,15 +1,17 @@
-import { Router, type RequestHandler } from 'express';
+import { Router, type RequestHandler, type Response } from 'express';
 import multer from 'multer';
 import { AppError } from '../../common/errors/AppError';
 import { authorize } from '../../common/middleware/authorize';
 import { validate, type Validated } from '../../common/middleware/validate';
 import { sendSuccess } from '../../common/utils/apiResponse';
 import { contextOf, requireUser } from '../../common/utils/request';
+import { ROLES } from '../../config/constants';
 import type { AnnualResultsService } from './annualResults.service';
 import type { ReportCardsService } from './reportCards.service';
 import {
-  annualSchemas, armTermSchemas, confirmImportSchemas, gridSchemas, importQuerySchemas, moderateSchemas, reportCardPdfSchemas,
-  saveGridSchemas, saveReportCardsSchemas, studentResultsSchemas, submitSchemas, unlockSchemas,
+  annualSchemas, armTermSchemas, cardAttendanceSchemas, cardCommentsSchemas, cardIdSchemas, classCardsPdfSchemas, confirmImportSchemas,
+  generateCardsSchemas, getTemplateSchemas, gridSchemas, importQuerySchemas, moderateSchemas, reportCardPdfSchemas, saveGridSchemas,
+  saveReportCardsSchemas, saveTemplateSchemas, studentResultsSchemas, submitSchemas, unlockSchemas,
 } from './results.schema';
 import type { ResultsService } from './results.service';
 import type { ScoresImportService } from './scores.import';
@@ -25,6 +27,14 @@ export function createResultsRouter(deps: {
 }): Router {
   const { scoresService, importService, resultsService, reportCardsService, studentResults, annual, authenticate: auth } = deps;
   const router = Router();
+
+  const sendPdf = (res: Response, pdf: { filename: string; buffer: Buffer }): void => {
+    res.status(200);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${pdf.filename}"`);
+    res.setHeader('Content-Length', String(pdf.buffer.length));
+    res.end(pdf.buffer);
+  };
 
   // ---- scores (the subject teacher)
   router.get('/scores/grid', auth, authorize('scores:enter'), validate(gridSchemas), async (req, res) => {
@@ -50,6 +60,41 @@ export function createResultsRouter(deps: {
   router.post('/scores/import/confirm', auth, authorize('scores:enter'), validate(confirmImportSchemas), async (req, res) => {
     const { body } = req.validated as Validated<typeof confirmImportSchemas>;
     sendSuccess(res, await importService.confirm(requireUser(req), body.importToken, contextOf(req)));
+  });
+
+  // ---- report cards. The fixed paths come first: /report-cards/templates/JSS and /report-cards/<id>/pdf
+  // would otherwise be read as /report-cards/:classArmId/:termId below.
+  router.get('/report-cards/templates/:level', auth, authorize('report-templates:read'), validate(getTemplateSchemas), async (req, res) => {
+    const { params } = req.validated as Validated<typeof getTemplateSchemas>;
+    sendSuccess(res, await reportCardsService.getTemplate(params.level));
+  });
+  router.put('/report-cards/templates/:level', auth, authorize('report-templates:write'), validate(saveTemplateSchemas), async (req, res) => {
+    const { params, body } = req.validated as Validated<typeof saveTemplateSchemas>;
+    sendSuccess(res, await reportCardsService.saveTemplate(requireUser(req), params.level, body, contextOf(req)));
+  });
+  router.post('/report-cards/generate', auth, authorize('report-cards:generate'), validate(generateCardsSchemas), async (req, res) => {
+    const { body } = req.validated as Validated<typeof generateCardsSchemas>;
+    sendSuccess(res, await reportCardsService.generate(requireUser(req), body.classArmId, body.termId, body.sessionId, contextOf(req)));
+  });
+  router.get('/report-cards/class/:classArmId/pdf', auth, authorize('report-cards:generate'), validate(classCardsPdfSchemas), async (req, res) => {
+    const { params, query } = req.validated as Validated<typeof classCardsPdfSchemas>;
+    sendPdf(res, await reportCardsService.classPdf(requireUser(req), params.classArmId, query.termId));
+  });
+  router.get('/report-cards/:id/pdf', auth, authorize('report-cards:view'), validate(cardIdSchemas), async (req, res) => {
+    const { params } = req.validated as Validated<typeof cardIdSchemas>;
+    sendPdf(res, await reportCardsService.pdf(requireUser(req), params.id));
+  });
+  router.get('/report-cards/:id', auth, authorize('report-cards:view'), validate(cardIdSchemas), async (req, res) => {
+    const { params } = req.validated as Validated<typeof cardIdSchemas>;
+    sendSuccess(res, await reportCardsService.view(requireUser(req), params.id));
+  });
+  router.patch('/report-cards/:id/attendance', auth, authorize('report-cards:compile'), validate(cardAttendanceSchemas), async (req, res) => {
+    const { params, body } = req.validated as Validated<typeof cardAttendanceSchemas>;
+    sendSuccess(res, await reportCardsService.setAttendance(requireUser(req), params.id, body, contextOf(req)));
+  });
+  router.patch('/report-cards/:id/comments', auth, authorize('report-cards:comment'), validate(cardCommentsSchemas), async (req, res) => {
+    const { params, body } = req.validated as Validated<typeof cardCommentsSchemas>;
+    sendSuccess(res, await reportCardsService.setComments(requireUser(req), params.id, body, contextOf(req)));
   });
 
   // ---- report cards (the class teacher)
@@ -95,12 +140,14 @@ export function createResultsRouter(deps: {
   });
   router.get('/students/:id/report-card.pdf', auth, authorize('report-cards:read'), validate(reportCardPdfSchemas), async (req, res) => {
     const { params, query } = req.validated as Validated<typeof reportCardPdfSchemas>;
-    const { filename, buffer } = await studentResults.reportCardPdf(requireUser(req), params.id, query.termId);
-    res.status(200);
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
-    res.setHeader('Content-Length', String(buffer.length));
-    res.end(buffer);
+    sendPdf(res, await studentResults.reportCardPdf(requireUser(req), params.id, query.termId));
+  });
+  // Parents and students see published cards of their own children. Teachers use /report-cards/{id} for the class they lead.
+  router.get('/students/:id/report-cards', auth, authorize('report-cards:view'), validate(cardIdSchemas), async (req, res) => {
+    const user = requireUser(req);
+    if (user.role === ROLES.TEACHER) throw new AppError('FORBIDDEN');
+    const { params } = req.validated as Validated<typeof cardIdSchemas>;
+    sendSuccess(res, await reportCardsService.forStudent(user, params.id));
   });
 
   return router;

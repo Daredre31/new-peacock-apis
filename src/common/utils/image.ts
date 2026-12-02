@@ -1,3 +1,5 @@
+import { logger } from './logger';
+
 /**
  * Works out the real type of an uploaded image from its first bytes.
  * The filename and the Content-Type header come from the client, so they prove nothing.
@@ -49,4 +51,26 @@ export function normalizeImageFileName(raw: string): string | null {
   const base = raw.replace(/\\/g, '/').split('/').pop() ?? '';
   const name = base.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, '-');
   return IMAGE_FILE_NAME.test(name) ? name : null;
+}
+
+
+const MAX_FETCH_BYTES = 3 * 1024 * 1024;
+
+/**
+ * Downloads a stored picture (a logo, a signature) so a PDF can embed it. Only https, short timeout, small size,
+ * and only a PNG or JPEG, because that is all PDFKit can draw. Returns null on any problem, so a document
+ * is still printed, just without the picture.
+ */
+export async function fetchPdfImage(url: string | null): Promise<Buffer | null> {
+  if (!url || !url.startsWith('https://')) return null;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(4_000) });
+    if (!res.ok) return null;
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const type = detectImageType(bytes);
+    return bytes.length <= MAX_FETCH_BYTES && (type === 'png' || type === 'jpeg') ? bytes : null;
+  } catch (err) {
+    logger.warn({ err }, 'could not load a picture for a PDF');
+    return null;
+  }
 }

@@ -11,6 +11,10 @@ interface ScoreDocument {
   termId: Types.ObjectId;
   components: Components;
   total: number;
+  /** The assessment version the score was entered under. Scores from before versions existed have none and belong to version 1. */
+  configVersionId?: Types.ObjectId | null;
+  /** Components filled in automatically from an exam. A value that no longer matches was changed by a teacher. */
+  autoFed?: Record<string, AutoFed> | null;
   grade: string | null; // stamped at publish
   remark: string | null;
   status: ScoreStatus;
@@ -20,6 +24,7 @@ interface ScoreDocument {
   createdAt: Date;
   updatedAt: Date;
 }
+export interface AutoFed { examId: string; value: number }
 type Row = ScoreDocument & { _id: Types.ObjectId };
 
 const oid = (ref: string) => ({ type: mongoose.Schema.Types.ObjectId, ref, required: true });
@@ -28,6 +33,8 @@ const schema = new mongoose.Schema<ScoreDocument>(
     studentId: oid('User'), classArmId: oid('ClassArm'), subjectId: oid('Subject'), termId: oid('Term'),
     components: { type: mongoose.Schema.Types.Mixed, default: {} },
     total: { type: Number, default: 0 },
+    configVersionId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    autoFed: { type: mongoose.Schema.Types.Mixed, default: null },
     grade: { type: String, default: null },
     remark: { type: String, default: null },
     status: { type: String, enum: Object.values(SCORE_STATUS), default: SCORE_STATUS.DRAFT },
@@ -47,11 +54,17 @@ const ScoreModel: Model<ScoreDocument> =
 export interface ScoreRecord {
   id: string; studentId: string; classArmId: string; subjectId: string; termId: string;
   components: Components; total: number; grade: string | null; remark: string | null;
-  status: ScoreStatus; locked: boolean; rev: number;
+  status: ScoreStatus; locked: boolean; rev: number; configVersionId: string | null;
+  /** Component key to what an exam filled in. See ScoreDocument. */
+  autoFed: Record<string, AutoFed>;
 }
 export interface ScoreWrite {
   studentId: string; classArmId: string; subjectId: string; termId: string;
   components: Components; total: number;
+  /** The version the scores are graded under. Set on every write, so a term never mixes structures. */
+  configVersionId?: string | undefined;
+  /** Set when an exam filled in a component, so a later change by a teacher can be told apart from it. */
+  autoFed?: Record<string, AutoFed> | undefined;
   /** What the writer saw. The write only applies if nobody changed it since. */
   expect: { rev: number; status: ScoreStatus; locked: boolean };
 }
@@ -61,6 +74,8 @@ const toRecord = (r: Row): ScoreRecord => ({
   id: r._id.toString(), studentId: r.studentId.toString(), classArmId: r.classArmId.toString(),
   subjectId: r.subjectId.toString(), termId: r.termId.toString(), components: r.components ?? {},
   total: r.total, grade: r.grade ?? null, remark: r.remark ?? null, status: r.status, locked: r.locked, rev: r.rev,
+  configVersionId: r.configVersionId?.toString() ?? null,
+  autoFed: r.autoFed ?? {},
 });
 
 const forGrid = async (classArmId: string, subjectId: string, termId: string): Promise<ScoreRecord[]> =>
@@ -98,7 +113,7 @@ async function saveMany(writes: ScoreWrite[], editedBy: string): Promise<void> {
     writes.map((w) => ({
       updateOne: {
         filter: { studentId: w.studentId, subjectId: w.subjectId, termId: w.termId, rev: w.expect.rev, status: w.expect.status, locked: w.expect.locked },
-        update: { $set: { classArmId: w.classArmId, components: w.components, total: w.total, editedBy }, $inc: { rev: 1 } },
+        update: { $set: { classArmId: w.classArmId, components: w.components, total: w.total, editedBy, ...(w.configVersionId ? { configVersionId: w.configVersionId } : {}), ...(w.autoFed ? { autoFed: w.autoFed } : {}) }, $inc: { rev: 1 } },
         upsert: true,
       },
     })),
@@ -134,4 +149,10 @@ async function setLocked(classArmId: string, termId: string, locked: boolean): P
   return result.modifiedCount;
 }
 
-export const scoreRepository = { forGrid, forArmTerm, forStudent, publishedForStudentsInTerms, anyExists, lockedExists, saveMany, transition, stampMany, setLocked };
+/** For the backfill script: gives every score from before versions existed the version it was entered under. Safe to repeat. */
+async function pinUnpinned(versionId: string): Promise<number> {
+  const result = await ScoreModel.updateMany({ configVersionId: null }, { $set: { configVersionId: versionId } });
+  return result.modifiedCount;
+}
+
+export const scoreRepository = { pinUnpinned, forGrid, forArmTerm, forStudent, publishedForStudentsInTerms, anyExists, lockedExists, saveMany, transition, stampMany, setLocked };

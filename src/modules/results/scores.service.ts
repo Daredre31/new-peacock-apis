@@ -7,12 +7,11 @@ import type { assignmentRepository } from '../academics/assignment.repository';
 import type { structureRepository } from '../academics/structure.repository';
 import { recordSafely, type AuditPort } from '../audit/audit.port';
 import type { NotificationService } from '../notifications/notification.service';
-import type { AssessmentConfig } from '../settings/assessment';
 import type { studentRepository } from '../users/student.repository';
 import type { taskRepository } from '../tasks/task.repository';
 import type { userRepository } from '../users/user.repository';
 import type { ResultsContext } from './results.context';
-import { totalOf, type Components } from './results.engine';
+import { splitOf, totalOf, type Components } from './results.engine';
 import { SCORE_STATUS, type ScoreWrite, type scoreRepository } from './score.repository';
 import { planWrites, scoreKey, teacherCanEdit } from './scores.plan';
 import { gradeFor } from '../settings/assessment';
@@ -24,7 +23,6 @@ export interface GridQuery { classArmId: string; subjectId: string; termId: stri
 export interface ScoresServiceDeps {
   ctx: ResultsContext;
   scores: typeof scoreRepository;
-  settings: { getAssessment(): Promise<AssessmentConfig> };
   assignments: Pick<typeof assignmentRepository, 'holds'>;
   structure: Pick<typeof structureRepository, 'subjectsByIds'>;
   students: Pick<typeof studentRepository, 'profileMap'>;
@@ -46,7 +44,7 @@ export async function writeScores(scores: Pick<typeof scoreRepository, 'saveMany
 // const fail = (field: string, issue: string): AppError => new AppError('VALIDATION_ERROR', { details: [{ field, issue }] });
 
 export function createScoresService(deps: ScoresServiceDeps) {
-  const { ctx, scores, settings, assignments, structure, students, tasks, users, notifier, audit } = deps;
+  const { ctx, scores, assignments, structure, students, tasks, users, notifier, audit } = deps;
 
   /** Only a teacher who holds this subject in this class (this session) gets in. Anyone else sees "not found". */
   async function teacherContext(actor: Actor, q: GridQuery) {
@@ -61,7 +59,7 @@ export function createScoresService(deps: ScoresServiceDeps) {
     async grid(actor: Actor, q: GridQuery) {
       const base = await teacherContext(actor, q);
       const [config, docs, profiles, ca, subject] = await Promise.all([
-        settings.getAssessment(), scores.forGrid(q.classArmId, q.subjectId, q.termId), students.profileMap(base.studentIds),
+        ctx.configFor(q.classArmId, q.termId), scores.forGrid(q.classArmId, q.subjectId, q.termId), students.profileMap(base.studentIds),
         tasks.caAverages(q.classArmId, q.subjectId, base.term.sessionId), structure.subjectsByIds([q.subjectId]),
       ]);
       const subjectInfo = subject.get(q.subjectId);
@@ -73,12 +71,15 @@ export function createScoresService(deps: ScoresServiceDeps) {
           const doc = byStudent.get(studentId);
           const components: Components = Object.fromEntries(config.components.map((c) => [c.key, doc?.components[c.key] ?? null]));
           const { total, complete } = totalOf(components, config);
+          const { ca: caSubtotal, exam: examScore } = splitOf(components, config);
           const taskInfo = ca.byStudent.get(studentId);
           return {
             studentId, studentName: profiles.get(studentId)?.name ?? '', admissionNo: profiles.get(studentId)?.admissionNo ?? '',
-            components, total, complete, grade: complete ? gradeFor(total, config.bands).grade : null,
+            components, caSubtotal, examScore, total, complete, grade: complete ? gradeFor(total, config.bands).grade : null,
             taskAverage: taskInfo?.average ?? null, tasksGraded: taskInfo?.graded ?? 0,
             status: doc?.status ?? null, editable: teacherCanEdit(doc) === 'OK',
+            // Components still holding the value an exam put there. Once a teacher changes one, it is no longer listed.
+            autoFilled: Object.entries(doc?.autoFed ?? {}).filter(([key, fed]) => doc?.components[key] === fed.value).map(([key]) => key),
           };
         })
         .sort((a, b) => a.studentName.localeCompare(b.studentName));
@@ -86,14 +87,15 @@ export function createScoresService(deps: ScoresServiceDeps) {
       return {
         classArm: { id: base.arm.id, name: base.arm.name }, term: { id: base.term.id, name: base.term.name },
         subject: { id: q.subjectId, name: subjectInfo.name, code: subjectInfo.code },
-        components: config.components, caTaskCount: ca.taskCount, rows,
+        components: config.components, version: config.version ?? null, caTotal: config.caTotal ?? null, examTotal: config.examTotal ?? null,
+        caTaskCount: ca.taskCount, rows,
       };
     },
 
     /** Saves some or all component scores for some or all students. Leave a component out to keep it, send null to clear it. */
     async saveGrid(actor: Actor, input: GridQuery & { entries: { studentId: string; components: Record<string, number | null> }[] }, c: Context) {
       const base = await teacherContext(actor, input);
-      const [config, docs] = await Promise.all([settings.getAssessment(), scores.forGrid(input.classArmId, input.subjectId, input.termId)]);
+      const [config, docs] = await Promise.all([ctx.configFor(input.classArmId, input.termId), scores.forGrid(input.classArmId, input.subjectId, input.termId)]);
 
       const plan = planWrites({
         armId: input.classArmId, termId: input.termId,
@@ -114,7 +116,7 @@ export function createScoresService(deps: ScoresServiceDeps) {
     async submit(actor: Actor, input: GridQuery, c: Context) {
       const base = await teacherContext(actor, input);
       const [config, docs, profiles] = await Promise.all([
-        settings.getAssessment(), scores.forGrid(input.classArmId, input.subjectId, input.termId), students.profileMap(base.studentIds),
+        ctx.configFor(input.classArmId, input.termId), scores.forGrid(input.classArmId, input.subjectId, input.termId), students.profileMap(base.studentIds),
       ]);
       if (base.studentIds.length === 0) throw new AppError('CONFLICT', { message: 'No students are enrolled in this class for this session' });
       if (docs.some((d) => d.locked)) throw new AppError('RESULT_LOCKED');

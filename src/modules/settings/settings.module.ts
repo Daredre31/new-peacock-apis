@@ -11,13 +11,14 @@ import type { AuthModule } from '../auth/auth.module';
 import { settingsRepository } from './settings.repository';
 import type { ImageStore } from '../../integrations/imageStore';
 import { brandingAssetSchemas, setGradingScaleSchemas, updateBrandingSchemas, updateSettingsSchemas } from './settings.schema';
+import type { AssessmentService } from '../assessment/assessment.service';
 import { createSettingsService } from './settings.service';
 
 const uploadImage = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 0 } });
 
-export function createSettingsModule(deps: { audit: AuditService; auth: AuthModule; images?: ImageStore; assessmentInUse?: () => Promise<boolean>; onStudentPasswordChangeOff?: () => Promise<number> }) {
+export function createSettingsModule(deps: { audit: AuditService; auth: AuthModule; images?: ImageStore; assessment: AssessmentService; onStudentPasswordChangeOff?: () => Promise<number> }) {
   const auth = deps.auth.middleware.authenticate;
-  const service = createSettingsService({ repo: settingsRepository, audit: deps.audit, assessmentInUse: deps.assessmentInUse, onStudentPasswordChangeOff: deps.onStudentPasswordChangeOff, images: deps.images });
+  const service = createSettingsService({ repo: settingsRepository, audit: deps.audit, assessment: deps.assessment, onStudentPasswordChangeOff: deps.onStudentPasswordChangeOff, images: deps.images });
 
   const router = Router();
   router.get('/settings/grading-scale', auth, authorize('grading-scale:read'), validate({}), async (_req, res) => {

@@ -1,0 +1,562 @@
+From d0a86b1919a7f50917a4ccde5d98965d563ba818 Mon Sep 17 00:00:00 2001
+From: Daredre <goodaredre@gmail.com>
+Date: Fri, 27 Nov 2026 05:17:04 +0000
+Subject: [PATCH 3/4] Attendance: teachers can mark from the start of the term,
+ and school breaks
+
+---
+ src/config/constants.ts                       |   1 +
+ .../attendance/attendance.repository.ts       |  57 +++++++++
+ src/modules/attendance/attendance.routes.ts   |  25 +++-
+ src/modules/attendance/attendance.schema.ts   |  33 ++++-
+ src/modules/attendance/attendance.service.ts  |  97 ++++++++++++++-
+ src/modules/dashboards/dashboard.schema.ts    |   2 +-
+ src/modules/dashboards/dashboard.service.ts   |   9 +-
+ tests/unit/attendance.test.ts                 | 114 ++++++++++++++++++
+ 8 files changed, 325 insertions(+), 13 deletions(-)
+ create mode 100644 tests/unit/attendance.test.ts
+
+diff --git a/src/config/constants.ts b/src/config/constants.ts
+index 776db3f..13c69c4 100644
+--- a/src/config/constants.ts
++++ b/src/config/constants.ts
+@@ -66,6 +66,7 @@ export const PERMISSIONS = {
+   // ---- attendance
+   'attendance:mark': [AD, TE], // service: teacher only for the class they teach as class teacher
+   'attendance:read': [SA, AD, TE, PA, ST],
++  'attendance-breaks:write': [SA, AD], // public holidays and other days the school is closed
+   'absence-notices:create': [PA],
+   'absence-notices:read': [AD, TE],
+   'staff-attendance:write': [AD],
+diff --git a/src/modules/attendance/attendance.repository.ts b/src/modules/attendance/attendance.repository.ts
+index 5da7085..b2784a7 100644
+--- a/src/modules/attendance/attendance.repository.ts
++++ b/src/modules/attendance/attendance.repository.ts
+@@ -5,11 +5,14 @@ export const ATTENDANCE_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'EXCUSED'] as c
+ export type AttendanceStatus = (typeof ATTENDANCE_STATUSES)[number];
+ export const STAFF_ATTENDANCE_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'ON_LEAVE'] as const;
+ export type StaffAttendanceStatus = (typeof STAFF_ATTENDANCE_STATUSES)[number];
++export const BREAK_TYPES = ['PUBLIC_HOLIDAY', 'TERM_BREAK', 'OTHER'] as const;
++export type BreakType = (typeof BREAK_TYPES)[number];
+ 
+ // Dates are plain YYYY-MM-DD strings: a school day has no time zone.
+ interface AttendanceDocument { studentId: Types.ObjectId; classArmId: Types.ObjectId; date: string; status: AttendanceStatus; markedBy: Types.ObjectId }
+ interface NoticeDocument { studentId: Types.ObjectId; parentId: Types.ObjectId; fromDate: string; toDate: string; reason: string; createdAt: Date }
+ interface StaffAttendanceDocument { staffId: Types.ObjectId; date: string; status: StaffAttendanceStatus; markedBy: Types.ObjectId }
++interface BreakDocument { name: string; type: BreakType; startDate: string; endDate: string; createdBy: Types.ObjectId }
+ type Row<T> = T & { _id: Types.ObjectId };
+ 
+ const attendanceSchema = new mongoose.Schema<AttendanceDocument>(
+@@ -51,6 +54,20 @@ const staffSchema = new mongoose.Schema<StaffAttendanceDocument>(
+ staffSchema.index({ staffId: 1, date: 1 }, { unique: true });
+ staffSchema.index({ date: 1 });
+ 
++const breakSchema = new mongoose.Schema<BreakDocument>(
++  {
++    name: { type: String, required: true, trim: true, maxlength: 80 },
++    type: { type: String, enum: BREAK_TYPES, required: true },
++    startDate: { type: String, required: true },
++    endDate: { type: String, required: true },
++    createdBy: { type: mongoose.Schema.Types.ObjectId, required: true },
++  },
++  { timestamps: true, versionKey: false },
++);
++breakSchema.index({ startDate: 1, endDate: 1 });
++
++const BreakModel: Model<BreakDocument> =
++  (mongoose.models.SchoolBreak as Model<BreakDocument> | undefined) ?? mongoose.model<BreakDocument>('SchoolBreak', breakSchema);
+ const AttendanceModel: Model<AttendanceDocument> =
+   (mongoose.models.Attendance as Model<AttendanceDocument> | undefined) ?? mongoose.model<AttendanceDocument>('Attendance', attendanceSchema);
+ const NoticeModel: Model<NoticeDocument> =
+@@ -60,6 +77,7 @@ const StaffAttendanceModel: Model<StaffAttendanceDocument> =
+ 
+ export interface AttendanceRecord { id: string; studentId: string; classArmId: string; date: string; status: AttendanceStatus; markedBy: string }
+ export interface NoticeRecord { id: string; studentId: string; parentId: string; fromDate: string; toDate: string; reason: string; createdAt: Date }
++export interface BreakRecord { id: string; name: string; type: BreakType; startDate: string; endDate: string }
+ export interface StaffAttendanceRecord { id: string; staffId: string; date: string; status: StaffAttendanceStatus; markedBy: string }
+ 
+ const OBJECT_ID = /^[a-f0-9]{24}$/;
+@@ -268,7 +286,46 @@ async function lowAttendance(
+     .slice(0, limit);
+ }
+ 
++const toBreak = (r: Row<BreakDocument>): BreakRecord => ({ id: r._id.toString(), name: r.name, type: r.type, startDate: r.startDate, endDate: r.endDate });
++
++/** Breaks that touch the range at any point. No range: all of them. */
++async function listBreaks(from?: string, to?: string): Promise<BreakRecord[]> {
++  const query: Record<string, unknown> = {};
++  if (to) query.startDate = { $lte: to };
++  if (from) query.endDate = { $gte: from };
++  return (await BreakModel.find(query).sort({ startDate: 1 }).limit(500).lean<Row<BreakDocument>[]>()).map(toBreak);
++}
++async function findBreakOn(date: string): Promise<BreakRecord | null> {
++  const row = await BreakModel.findOne({ startDate: { $lte: date }, endDate: { $gte: date } }).sort({ startDate: 1 }).lean<Row<BreakDocument>>();
++  return row ? toBreak(row) : null;
++}
++async function findBreak(id: string): Promise<BreakRecord | null> {
++  if (!OBJECT_ID.test(id)) return null;
++  const row = await BreakModel.findById(id).lean<Row<BreakDocument>>();
++  return row ? toBreak(row) : null;
++}
++async function createBreak(data: { name: string; type: BreakType; startDate: string; endDate: string }, createdBy: string): Promise<BreakRecord> {
++  const row = await BreakModel.create({ ...data, createdBy });
++  return toBreak(row.toObject() as Row<BreakDocument>);
++}
++async function updateBreak(id: string, patch: Partial<{ name: string; type: BreakType; startDate: string; endDate: string }>): Promise<BreakRecord | null> {
++  const row = await BreakModel.findByIdAndUpdate(id, { $set: patch }, { new: true }).lean<Row<BreakDocument>>();
++  return row ? toBreak(row) : null;
++}
++async function deleteBreak(id: string): Promise<boolean> {
++  return (await BreakModel.deleteOne({ _id: id })).deletedCount === 1;
++}
++/** How many student marks exist on these days, and removing them. */
++const countMarks = (from: string, to: string): Promise<number> => AttendanceModel.countDocuments({ date: { $gte: from, $lte: to } });
++async function clearMarks(from: string, to: string): Promise<number> {
++  return (await AttendanceModel.deleteMany({ date: { $gte: from, $lte: to } })).deletedCount;
++}
++/** The days in the range on which this class arm has been marked. */
++const markedDates = async (classArmId: string, from: string, to: string): Promise<string[]> =>
++  AttendanceModel.distinct('date', { classArmId, date: { $gte: from, $lte: to } });
++
+ export const attendanceRepository = {
++  listBreaks, findBreakOn, findBreak, createBreak, updateBreak, deleteBreak, countMarks, clearMarks, markedDates,
+   upsertAttendance, listAttendance, summaryFor, markExcused, noticesCovering,
+   createNotice, listNotices, upsertStaffAttendance,
+    listStaffAttendance, summaryForMany,
+diff --git a/src/modules/attendance/attendance.routes.ts b/src/modules/attendance/attendance.routes.ts
+index 12acc66..0abe33b 100644
+--- a/src/modules/attendance/attendance.routes.ts
++++ b/src/modules/attendance/attendance.routes.ts
+@@ -6,7 +6,7 @@ import { buildPageMeta, sendCreated, sendSuccess } from '../../common/utils/apiR
+ import { contextOf, requireUser } from '../../common/utils/request';
+ import { ROLES } from '../../config/constants';
+ import {
+-  createNoticeSchemas, listAttendanceSchemas, listNoticesSchemas, listStaffAttendanceSchemas,
++  breakIdSchemas, calendarSchemas, createBreakSchemas, createNoticeSchemas, listBreaksSchemas, updateBreakSchemas, listAttendanceSchemas, listNoticesSchemas, listStaffAttendanceSchemas,
+   markClassSchemas, markStaffSchemas, studentAttendanceSchemas,
+ } from './attendance.schema';
+ import type { AttendanceService } from './attendance.service';
+@@ -20,6 +20,29 @@ export function createAttendanceRouter(deps: { service: AttendanceService; authe
+     sendSuccess(res, await s.markClassDay(requireUser(req), params.id, body, contextOf(req)));
+   });
+ 
++  router.get('/attendance/class-arms/:id/calendar', auth, authorize('attendance:mark'), validate(calendarSchemas), async (req, res) => {
++    const { params, query } = req.validated as Validated<typeof calendarSchemas>;
++    sendSuccess(res, await s.calendar(requireUser(req), params.id, query.termId));
++  });
++
++  router.get('/attendance/breaks', auth, authorize('attendance:read'), validate(listBreaksSchemas), async (req, res) => {
++    const { query } = req.validated as Validated<typeof listBreaksSchemas>;
++    sendSuccess(res, await s.listBreaks(query));
++  });
++  router.post('/attendance/breaks', auth, authorize('attendance-breaks:write'), validate(createBreakSchemas), async (req, res) => {
++    const { body } = req.validated as Validated<typeof createBreakSchemas>;
++    sendCreated(res, await s.createBreak(requireUser(req), body, contextOf(req)));
++  });
++  router.patch('/attendance/breaks/:id', auth, authorize('attendance-breaks:write'), validate(updateBreakSchemas), async (req, res) => {
++    const { params, body } = req.validated as Validated<typeof updateBreakSchemas>;
++    sendSuccess(res, await s.updateBreak(requireUser(req), params.id, body, contextOf(req)));
++  });
++  router.delete('/attendance/breaks/:id', auth, authorize('attendance-breaks:write'), validate(breakIdSchemas), async (req, res) => {
++    const { params } = req.validated as Validated<typeof breakIdSchemas>;
++    await s.deleteBreak(requireUser(req), params.id, contextOf(req));
++    sendSuccess(res, null);
++  });
++
+   router.get('/attendance', auth, authorize('attendance:read'), validate(listAttendanceSchemas), async (req, res) => {
+     const user = requireUser(req);
+     if (user.role === ROLES.PARENT || user.role === ROLES.STUDENT) throw new AppError('FORBIDDEN');
+diff --git a/src/modules/attendance/attendance.schema.ts b/src/modules/attendance/attendance.schema.ts
+index f116b82..bb457ce 100644
+--- a/src/modules/attendance/attendance.schema.ts
++++ b/src/modules/attendance/attendance.schema.ts
+@@ -2,7 +2,7 @@ import { z } from 'zod';
+ import { paginationShape } from '../../common/utils/pagination';
+ import { PERMISSIONS, ROLES } from '../../config/constants';
+ import type { OpenApiRegistry } from '../../openapi/registry';
+-import { ATTENDANCE_STATUSES, STAFF_ATTENDANCE_STATUSES } from './attendance.repository';
++import { ATTENDANCE_STATUSES, BREAK_TYPES, STAFF_ATTENDANCE_STATUSES } from './attendance.repository';
+ 
+ const objectId = z.string().regex(/^[a-f0-9]{24}$/);
+ const idParams = z.object({ id: objectId });
+@@ -41,15 +41,44 @@ export const listStaffQuery = z.object({
+ });
+ export const listStaffAttendanceSchemas = { query: listStaffQuery };
+ 
++const breakFields = { name: z.string().trim().min(2).max(80), type: z.enum(BREAK_TYPES) };
++const clearMarks = z.boolean().optional().describe('Delete attendance marks that already exist on these days. Without it, a break over marked days is refused');
++export const createBreakSchemas = {
++  body: z.object({ ...breakFields, startDate: date, endDate: date.optional().describe('Leave out for a single day'), clearMarks }).strict(),
++};
++export const updateBreakSchemas = {
++  params: idParams,
++  body: z.object({ name: breakFields.name.optional(), type: breakFields.type.optional(), startDate: date.optional(), endDate: date.optional(), clearMarks }).strict()
++    .refine((b) => Object.values(b).some((v) => v !== undefined), { message: 'Nothing to update', path: ['name'] }),
++};
++export const breakIdSchemas = { params: idParams };
++export const listBreaksQuery = z.object({ from: date.optional(), to: date.optional() });
++export const listBreaksSchemas = { query: listBreaksQuery };
++export const calendarSchemas = { params: idParams, query: z.object({ termId: objectId }) };
++
+ const attendanceRow = z.object({ id: z.string(), studentId: z.string(), studentName: z.string(), classArmId: z.string(), date, status: studentStatus, markedBy: z.string() });
+ const noticeView = z.object({ id: z.string(), studentId: z.string(), studentName: z.string(), parentId: z.string(), fromDate: date, toDate: date, reason: z.string(), createdAt: z.iso.datetime() });
++const breakView = z.object({ id: z.string(), name: z.string(), type: z.enum(BREAK_TYPES), startDate: date, endDate: date });
++const calendarView = z.object({
++  term: z.object({ id: z.string(), name: z.string(), locked: z.boolean() }),
++  days: z.array(z.object({
++    date, weekday: z.number().int().describe('1 Monday to 7 Sunday'), state: z.enum(['SCHOOL_DAY', 'WEEKEND', 'BREAK']),
++    break: z.object({ id: z.string(), name: z.string(), type: z.enum(BREAK_TYPES) }).nullable(), marked: z.boolean().describe('Attendance has been taken for this class on this day'),
++  })),
++  schoolDays: z.number().int(), marked: z.number().int(), unmarked: z.number().int().describe('School days with no attendance yet'),
++});
+ const staffRow = z.object({ id: z.string(), staffId: z.string(), staffName: z.string(), date, status: staffStatus, markedBy: z.string() });
+ 
+ export function registerAttendanceOperations(registry: OpenApiRegistry): void {
+   const tags = ['attendance'];
+   const page = (data: z.ZodType) => ({ status: 200, description: 'A page', data: z.array(data), paginated: true as const });
+ 
+-  registry.register({ method: 'put', path: '/attendance/class-arms/{id}', operationId: 'markClassAttendance', summary: "Mark a day's attendance for a class arm. The class teacher (last 14 days) or an admin. Absences covered by a notice become EXCUSED", tags, roles: PERMISSIONS['attendance:mark'], request: markClassSchemas, success: { status: 200, description: 'Saved', data: z.object({ classArmId: z.string(), date, saved: z.number().int(), present: z.number().int(), absent: z.number().int(), late: z.number().int(), excused: z.number().int() }) }, errors: ['NOT_FOUND', 'CONFLICT'] });
++  registry.register({ method: 'put', path: '/attendance/class-arms/{id}', operationId: 'markClassAttendance', summary: "Mark a day's attendance for a class arm. The class teacher or an admin, on any day from the first day of the term up to today (not in a closed term, and not on a school break). Absences covered by a notice become EXCUSED", tags, roles: PERMISSIONS['attendance:mark'], request: markClassSchemas, success: { status: 200, description: 'Saved', data: z.object({ classArmId: z.string(), date, saved: z.number().int(), present: z.number().int(), absent: z.number().int(), late: z.number().int(), excused: z.number().int() }) }, errors: ['NOT_FOUND', 'CONFLICT'] });
++  registry.register({ method: 'get', path: '/attendance/breaks', operationId: 'listSchoolBreaks', summary: 'Public holidays and other days the school is closed, oldest first. Filter by a date range', tags, roles: PERMISSIONS['attendance:read'], request: { query: listBreaksQuery }, success: { status: 200, description: 'The breaks', data: z.array(breakView) } });
++  registry.register({ method: 'post', path: '/attendance/breaks', operationId: 'createSchoolBreak', summary: 'Record a public holiday, term break or other closure for one day or a range. Attendance cannot be taken on these days', tags, roles: PERMISSIONS['attendance-breaks:write'], request: { body: createBreakSchemas.body }, success: { status: 201, description: 'Created', data: breakView }, errors: ['VALIDATION_ERROR', 'CONFLICT'] });
++  registry.register({ method: 'patch', path: '/attendance/breaks/{id}', operationId: 'updateSchoolBreak', summary: 'Change a break\'s name, type or dates', tags, roles: PERMISSIONS['attendance-breaks:write'], request: updateBreakSchemas, success: { status: 200, description: 'Saved', data: breakView }, errors: ['NOT_FOUND', 'VALIDATION_ERROR', 'CONFLICT'] });
++  registry.register({ method: 'delete', path: '/attendance/breaks/{id}', operationId: 'deleteSchoolBreak', summary: 'Remove a break. Attendance can be taken on those days again', tags, roles: PERMISSIONS['attendance-breaks:write'], request: { params: idParams }, success: { status: 200, description: 'Deleted', data: z.null() }, errors: ['NOT_FOUND'] });
++  registry.register({ method: 'get', path: '/attendance/class-arms/{id}/calendar', operationId: 'getAttendanceCalendar', summary: 'Every day of the term up to today for one class: school day, weekend or break (with its name), and whether attendance has been taken. Shows a teacher which days are still unmarked', tags, roles: PERMISSIONS['attendance:mark'], request: calendarSchemas, success: { status: 200, description: 'The calendar', data: calendarView }, errors: ['NOT_FOUND'] });
+   registry.register({ method: 'get', path: '/attendance', operationId: 'listAttendance', summary: 'Attendance records. Teachers see only their classes', tags, roles: [ROLES.SUPER_ADMIN, ROLES.ADMIN, ROLES.TEACHER], request: { query: listAttendanceQuery }, success: page(attendanceRow) });
+   registry.register({ method: 'get', path: '/students/{id}/attendance', operationId: 'getStudentAttendance', summary: "One student's attendance with totals (parents: own children, students: themselves)", tags, roles: PERMISSIONS['attendance:read'], request: { params: idParams, query: studentAttendanceQuery }, success: { status: 200, description: 'Summary and a page of records', data: z.object({ summary: z.object({ PRESENT: z.number().int(), ABSENT: z.number().int(), LATE: z.number().int(), EXCUSED: z.number().int(), days: z.number().int(), rate: z.number().nullable() }), records: z.array(attendanceRow) }), paginated: true }, errors: ['NOT_FOUND'] });
+   registry.register({ method: 'post', path: '/absence-notices', operationId: 'createAbsenceNotice', summary: 'A parent reports a child absent for some days. Marks existing absences as excused', tags, roles: PERMISSIONS['absence-notices:create'], request: { body: noticeBody }, success: { status: 201, description: 'Recorded', data: noticeView }, errors: ['NOT_FOUND'] });
+diff --git a/src/modules/attendance/attendance.service.ts b/src/modules/attendance/attendance.service.ts
+index a461813..d92729d 100644
+--- a/src/modules/attendance/attendance.service.ts
++++ b/src/modules/attendance/attendance.service.ts
+@@ -1,6 +1,6 @@
+ import { AppError, type ErrorDetail } from '../../common/errors/AppError';
+ import type { ScopeService } from '../../common/scope/scope.service';
+-import { daysBetween, eachDate, isIsoDate, isWeekday, schoolToday } from '../../common/utils/dates';
++import { daysBetween, eachDate, isIsoDate, isoWeekday, isWeekday, schoolToday } from '../../common/utils/dates';
+ import { logger } from '../../common/utils/logger';
+ import { sanitizeText } from '../../common/utils/text';
+ import { ROLES, type Role } from '../../config/constants';
+@@ -13,12 +13,14 @@ import type { NotificationService } from '../notifications/notification.service'
+ import type { RequestEvents } from '../requests/request.events';
+ import type { staffRepository } from '../users/staff.repository';
+ import type { studentRepository } from '../users/student.repository';
+-import type { AttendanceFilter, AttendanceStatus, StaffAttendanceStatus, attendanceRepository } from './attendance.repository';
++import type { AttendanceFilter, AttendanceStatus, BreakType, StaffAttendanceStatus, attendanceRepository } from './attendance.repository';
+ 
+ interface Actor { id: string; role: Role }
+ interface Context { ip: string; requestId: string }
+ 
+-const TEACHER_BACKDATE_DAYS = 14;
++/** A parent's absence notice can reach back this far. Teachers have no such limit: they can mark from the first day of the term. */
++const NOTICE_BACKDATE_DAYS = 14;
++const MAX_BREAK_DAYS = 120;
+ const STAFF_BACKDATE_DAYS = 90;
+ const MAX_NOTICE_DAYS = 30;
+ 
+@@ -26,7 +28,7 @@ export interface AttendanceServiceDeps {
+   repo: typeof attendanceRepository;
+   scope: Pick<ScopeService, 'assertCanAccessStudent' | 'assertCanMarkAttendance'>;
+   enrolments: Pick<typeof enrolmentRepository, 'forStudents' | 'studentIdsInArms'>;
+-  sessions: Pick<typeof sessionRepository, 'findTermByDate' | 'findCurrentSession'>;
++  sessions: Pick<typeof sessionRepository, 'findTermByDate' | 'findCurrentSession' | 'findTerm'>;
+   structure: Pick<typeof structureRepository, 'findArm'>;
+   students: Pick<typeof studentRepository, 'nameMap'>;
+   staff: Pick<typeof staffRepository, 'nameMap' | 'activeUserIds'>;
+@@ -69,16 +71,32 @@ export function createAttendanceService(deps: AttendanceServiceDeps) {
+     return items.map((i) => ({ ...i, studentName: names.get(i.studentId) ?? '' }));
+   }
+ 
++  async function assertBreakDates(startDate: string, endDate: string, clearMarks: boolean): Promise<void> {
++    if (!isIsoDate(startDate)) throw fail('startDate', 'Use the format YYYY-MM-DD');
++    if (!isIsoDate(endDate)) throw fail('endDate', 'Use the format YYYY-MM-DD');
++    if (endDate < startDate) throw fail('endDate', 'Must not be before the first day');
++    if (daysBetween(startDate, endDate) + 1 > MAX_BREAK_DAYS) throw fail('endDate', `A break can cover at most ${MAX_BREAK_DAYS} days`);
++    if (!clearMarks) {
++      const marks = await repo.countMarks(startDate, endDate);
++      if (marks > 0) {
++        throw new AppError('CONFLICT', { message: `${marks} attendance mark(s) already exist on these days. Send clearMarks: true to remove them and close the school on these days.` });
++      }
++    }
++  }
++
+   return {
+     /** The class teacher marks their own class. An admin can mark any class. */
+     async markClassDay(actor: Actor, armId: string, input: { date: string; entries: { studentId: string; status: AttendanceStatus }[] }, ctx: Context) {
+       if (!(await structure.findArm(armId))) throw new AppError('NOT_FOUND');
+       await scope.assertCanMarkAttendance(actor, armId);
+-      assertSchoolDate('date', input.date, actor.role === ROLES.TEACHER ? TEACHER_BACKDATE_DAYS : null);
++      // Any day from the first day of the term up to today, for a teacher as well as an admin. A closed term stays closed.
++      assertSchoolDate('date', input.date, null);
+ 
+       const term = await sessions.findTermByDate(input.date);
+       if (!term) throw fail('date', 'This date is not inside any term');
+       if (term.locked) throw new AppError('CONFLICT', { message: 'This term is closed' });
++      const closed = await repo.findBreakOn(input.date);
++      if (closed) throw fail('date', `${closed.name} (${closed.startDate} to ${closed.endDate}) is a school break, so attendance is not taken`);
+ 
+       const enrolled = new Set(await enrolments.studentIdsInArms([armId], term.sessionId));
+       const seen = new Set<string>();
+@@ -138,6 +156,73 @@ export function createAttendanceService(deps: AttendanceServiceDeps) {
+       };
+     },
+ 
++    // ---- school breaks: public holidays and other days the school is closed
++
++    async listBreaks(input: { from?: string | undefined; to?: string | undefined }) {
++      return repo.listBreaks(input.from, input.to);
++    },
++
++    /** Marking is refused on a break, so marks that already exist on those days must go first. The admin has to ask for that explicitly. */
++    async createBreak(actor: Actor, input: { name: string; type: BreakType; startDate: string; endDate?: string | undefined; clearMarks?: boolean | undefined }, ctx: Context) {
++      const endDate = input.endDate ?? input.startDate;
++      await assertBreakDates(input.startDate, endDate, input.clearMarks === true);
++      const cleared = input.clearMarks ? await repo.clearMarks(input.startDate, endDate) : 0;
++      const created = await repo.createBreak({ name: sanitizeText(input.name), type: input.type, startDate: input.startDate, endDate }, actor.id);
++      await log('SCHOOL_BREAK_CREATED', actor, ctx, 'schoolBreak', created.id, { ...created, clearedMarks: cleared });
++      return created;
++    },
++
++    async updateBreak(actor: Actor, id: string, input: { name?: string | undefined; type?: BreakType | undefined; startDate?: string | undefined; endDate?: string | undefined; clearMarks?: boolean | undefined }, ctx: Context) {
++      const before = await repo.findBreak(id);
++      if (!before) throw new AppError('NOT_FOUND');
++      const startDate = input.startDate ?? before.startDate;
++      const endDate = input.endDate ?? before.endDate;
++      await assertBreakDates(startDate, endDate, input.clearMarks === true);
++      const cleared = input.clearMarks ? await repo.clearMarks(startDate, endDate) : 0;
++      const after = await repo.updateBreak(id, {
++        ...(input.name !== undefined && { name: sanitizeText(input.name) }), ...(input.type !== undefined && { type: input.type }), startDate, endDate,
++      });
++      if (!after) throw new AppError('NOT_FOUND');
++      await log('SCHOOL_BREAK_UPDATED', actor, ctx, 'schoolBreak', id, { before, after, clearedMarks: cleared });
++      return after;
++    },
++
++    async deleteBreak(actor: Actor, id: string, ctx: Context): Promise<void> {
++      const before = await repo.findBreak(id);
++      if (!before || !(await repo.deleteBreak(id))) throw new AppError('NOT_FOUND');
++      await log('SCHOOL_BREAK_DELETED', actor, ctx, 'schoolBreak', id, { ...before });
++    },
++
++    /**
++     * Every day of the term up to today for one class, so the teacher can see what is a school day, what is a weekend or a break,
++     * and which school days still have no attendance. A weekend can still be marked, as before.
++     */
++    async calendar(actor: Actor, armId: string, termId: string) {
++      if (!(await structure.findArm(armId))) throw new AppError('NOT_FOUND');
++      await scope.assertCanMarkAttendance(actor, armId);
++      const term = await sessions.findTerm(termId);
++      if (!term) throw new AppError('NOT_FOUND');
++
++      const start = term.startDate.toISOString().slice(0, 10);
++      const end = term.endDate.toISOString().slice(0, 10);
++      const today = schoolToday();
++      const last = end < today ? end : today;
++      if (last < start) return { term: { id: term.id, name: term.name, locked: term.locked }, days: [], schoolDays: 0, marked: 0, unmarked: 0 };
++
++      const [breaks, markedOn] = await Promise.all([repo.listBreaks(start, last), repo.markedDates(armId, start, last)]);
++      const marked = new Set(markedOn);
++      const days = eachDate(start, last, 400).map((date) => {
++        const closed = breaks.find((b) => b.startDate <= date && b.endDate >= date);
++        const state = closed ? ('BREAK' as const) : isWeekday(date) ? ('SCHOOL_DAY' as const) : ('WEEKEND' as const);
++        return { date, weekday: isoWeekday(date), state, break: closed ? { id: closed.id, name: closed.name, type: closed.type } : null, marked: marked.has(date) };
++      });
++      const schoolDays = days.filter((d) => d.state === 'SCHOOL_DAY');
++      return {
++        term: { id: term.id, name: term.name, locked: term.locked }, days,
++        schoolDays: schoolDays.length, marked: schoolDays.filter((d) => d.marked).length, unmarked: schoolDays.filter((d) => !d.marked).length,
++      };
++    },
++
+     /** A parent tells the school a child will be, or was, absent. */
+     async createNotice(actor: Actor, input: { studentId: string; fromDate: string; toDate: string; reason: string }, ctx: Context) {
+       await scope.assertCanAccessStudent(actor, input.studentId); // only your own linked children
+@@ -146,7 +231,7 @@ export function createAttendanceService(deps: AttendanceServiceDeps) {
+       if (input.toDate < input.fromDate) throw fail('toDate', 'Must not be before the first day');
+       if (daysBetween(input.fromDate, input.toDate) + 1 > MAX_NOTICE_DAYS) throw fail('toDate', `A notice can cover at most ${MAX_NOTICE_DAYS} days`);
+       const today = schoolToday();
+-      if (daysBetween(input.fromDate, today) > TEACHER_BACKDATE_DAYS) throw fail('fromDate', 'Too far in the past. Please contact the school');
++      if (daysBetween(input.fromDate, today) > NOTICE_BACKDATE_DAYS) throw fail('fromDate', 'Too far in the past. Please contact the school');
+       if (daysBetween(today, input.toDate) > 90) throw fail('toDate', 'Too far in the future');
+ 
+       const notice = await repo.createNotice({ ...input, parentId: actor.id, reason: sanitizeText(input.reason) });
+diff --git a/src/modules/dashboards/dashboard.schema.ts b/src/modules/dashboards/dashboard.schema.ts
+index 206e074..b687e7a 100644
+--- a/src/modules/dashboards/dashboard.schema.ts
++++ b/src/modules/dashboards/dashboard.schema.ts
+@@ -14,7 +14,7 @@ const requestItem = z.object({ id: z.string(), reference: z.string(), type: z.st
+ const fees = z.record(z.string(), z.unknown()).nullable();
+ 
+ const statsShape = {
+-  generatedAt: iso, date: z.string(), term: idName.nullable(),
++  generatedAt: iso, date: z.string(), breakToday: z.object({ name: z.string(), type: z.string() }).nullable().describe('Set when today is a public holiday or other school break'), term: idName.nullable(),
+   counts: z.object({ students: num, teachers: num, admins: num, staff: num, parents: num }),
+   staffToday: z.object({ total: num, present: num, late: num, onLeave: num, absent: num, notMarked: num, available: num }),
+   attendanceToday: z.object({ marked: num, present: num, late: num, excused: num, absent: num, rate, classesTotal: num, classesMarked: num }),
+diff --git a/src/modules/dashboards/dashboard.service.ts b/src/modules/dashboards/dashboard.service.ts
+index 6a73ce8..4237fc1 100644
+--- a/src/modules/dashboards/dashboard.service.ts
++++ b/src/modules/dashboards/dashboard.service.ts
+@@ -47,7 +47,7 @@ export interface DashboardDeps {
+   parents: Pick<typeof parentRepository, 'countActive'>;
+   structure: Pick<typeof structureRepository, 'armsByIds' | 'classesByIds' | 'subjectsByIds'>;
+   sessions: Pick<typeof sessionRepository, 'findCurrentSession' | 'findCurrentTerm'>;
+-  attendance: Pick<typeof attendanceRepository, 'studentSummaryForDate' | 'staffSummaryForDate' | 'armIdsMarkedOn' | 'lowAttendance' | 'summaryForMany'>;
++  attendance: Pick<typeof attendanceRepository, 'studentSummaryForDate' | 'staffSummaryForDate' | 'armIdsMarkedOn' | 'lowAttendance' | 'summaryForMany' | 'findBreakOn'>;
+   enrolments: Pick<typeof enrolmentRepository, 'listForSession' | 'forStudents'>;
+   requests: Pick<typeof requestRepository, 'list'>;
+   exams: Pick<typeof examRepository, 'list' | 'upcomingForTeacher'>;
+@@ -96,10 +96,11 @@ export function createDashboardService(deps: DashboardDeps) {
+     return cached('dash:v1:stats', STATS_TTL_SECONDS, async () => {
+       const today = schoolToday();
+       const [session, term, policy] = await Promise.all([sessions.findCurrentSession(), sessions.findCurrentTerm(), settings.getPolicy()]);
+-      const [studentCount, staffCounts, parentCount, studentsToday, staffToday, markedIds, enrolled] = await Promise.all([
++      const [studentCount, staffCounts, parentCount, studentsToday, staffToday, markedIds, enrolled, breakToday] = await Promise.all([
+         students.countActive(), staff.countActiveByType(), parents.countActive(),
+         attendance.studentSummaryForDate(today), attendance.staffSummaryForDate(today), attendance.armIdsMarkedOn(today),
+         session ? enrolments.listForSession(session.id, undefined, 20_000) : Promise.resolve([]),
++        attendance.findBreakOn(today),
+       ]);
+ 
+       const staffTotal = staffCounts.ADMIN + staffCounts.TEACHER;
+@@ -109,7 +110,8 @@ export function createDashboardService(deps: DashboardDeps) {
+       // Classes with students, and which of them have been marked today.
+       const withStudents = [...new Set(enrolled.map((e) => e.classArmId))];
+       const markedSet = new Set(markedIds);
+-      const unmarked = isWeekday(today) ? withStudents.filter((id) => !markedSet.has(id)) : [];
++      // No class is "unmarked" on a public holiday or other break.
++      const unmarked = isWeekday(today) && !breakToday ? withStudents.filter((id) => !markedSet.has(id)) : [];
+       const unmarkedLabels = await armLabels(unmarked.slice(0, 20));
+ 
+       const low = term && today >= termDates(term).from
+@@ -119,6 +121,7 @@ export function createDashboardService(deps: DashboardDeps) {
+ 
+       return {
+         date: today,
++        breakToday: breakToday ? { name: breakToday.name, type: breakToday.type } : null,
+         term: term ? { id: term.id, name: term.name } : null,
+         counts: { students: studentCount, teachers: staffCounts.TEACHER, admins: staffCounts.ADMIN, staff: staffTotal, parents: parentCount },
+         staffToday: {
+diff --git a/tests/unit/attendance.test.ts b/tests/unit/attendance.test.ts
+new file mode 100644
+index 0000000..44c19ab
+--- /dev/null
++++ b/tests/unit/attendance.test.ts
+@@ -0,0 +1,114 @@
++import { describe, expect, it } from 'vitest';
++import { addDays, schoolToday } from '../../src/common/utils/dates';
++import { ROLES } from '../../src/config/constants';
++import { createAttendanceService } from '../../src/modules/attendance/attendance.service';
++
++const ctx = { ip: '127.0.0.1', requestId: 'r1' };
++const teacher = { id: 't1', role: ROLES.TEACHER };
++const admin = { id: 'a1', role: ROLES.ADMIN };
++
++/** A term that began 60 days ago and ends 60 days from now, with in-memory attendance and breaks. */
++function setup(locked = false) {
++  const today = schoolToday();
++  const start = addDays(today, -60);
++  const term = { id: 'term1', name: 'Term', sessionId: 'sess1', startDate: new Date(`${start}T00:00:00Z`), endDate: new Date(`${addDays(today, 60)}T00:00:00Z`), locked };
++  const marks: { date: string; classArmId: string; studentId: string }[] = [];
++  const breaks: { id: string; name: string; type: 'PUBLIC_HOLIDAY' | 'TERM_BREAK' | 'OTHER'; startDate: string; endDate: string }[] = [];
++  const within = (d: string, a: string, b: string) => d >= a && d <= b;
++
++  const service = createAttendanceService({
++    repo: {
++      findBreakOn: async (d: string) => breaks.find((b) => within(d, b.startDate, b.endDate)) ?? null,
++      listBreaks: async (from?: string, to?: string) => breaks.filter((b) => (!to || b.startDate <= to) && (!from || b.endDate >= from)),
++      findBreak: async (id: string) => breaks.find((b) => b.id === id) ?? null,
++      createBreak: async (data: { name: string; type: 'PUBLIC_HOLIDAY'; startDate: string; endDate: string }) => { const b = { id: `b${breaks.length + 1}`, ...data }; breaks.push(b); return b; },
++      deleteBreak: async (id: string) => { const i = breaks.findIndex((b) => b.id === id); if (i >= 0) breaks.splice(i, 1); return i >= 0; },
++      countMarks: async (from: string, to: string) => marks.filter((m) => within(m.date, from, to)).length,
++      clearMarks: async (from: string, to: string) => { const keep = marks.filter((m) => !within(m.date, from, to)); const n = marks.length - keep.length; marks.length = 0; marks.push(...keep); return n; },
++      markedDates: async (armId: string, from: string, to: string) => [...new Set(marks.filter((m) => m.classArmId === armId && within(m.date, from, to)).map((m) => m.date))],
++      noticesCovering: async () => [],
++      upsertAttendance: async (rows: { date: string; classArmId: string; studentId: string }[]) => { for (const r of rows) marks.push({ date: r.date, classArmId: r.classArmId, studentId: r.studentId }); },
++    } as never,
++    scope: { assertCanAccessStudent: async () => undefined, assertCanMarkAttendance: async () => undefined },
++    enrolments: { forStudents: async () => new Map(), studentIdsInArms: async () => ['s1', 's2'] },
++    sessions: { findTermByDate: async (d: string) => (within(d, start, addDays(today, 60)) ? term : null), findCurrentSession: async () => null, findTerm: async () => term } as never,
++    structure: { findArm: async () => ({ id: 'arm1' }) } as never,
++    students: { nameMap: async () => new Map() },
++    staff: { nameMap: async () => new Map(), activeUserIds: async () => new Set() },
++    teacherArms: { armIdsOf: async () => ['arm1'] },
++    notifier: { notify: async () => undefined } as never,
++    events: { onDecided: () => undefined } as never,
++    audit: { record: async () => undefined } as never,
++  });
++  const mark = (actor: typeof teacher, date: string) => service.markClassDay(actor, 'arm1', { date, entries: [{ studentId: 's1', status: 'PRESENT' }, { studentId: 's2', status: 'ABSENT' }] }, ctx);
++  return { service, mark, today, start, marks, breaks };
++}
++
++describe('teachers marking earlier days', () => {
++  it('lets a teacher mark a day well over 14 days ago, and the first day of the term', async () => {
++    const { mark, today, start } = setup();
++    expect((await mark(teacher, addDays(today, -40))).saved).toBe(2);
++    expect((await mark(teacher, start)).saved).toBe(2);
++  });
++
++  it('still refuses a future date, a date outside any term and a closed term', async () => {
++    const { mark, today, start } = setup();
++    await expect(mark(teacher, addDays(today, 1))).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
++    await expect(mark(teacher, addDays(start, -1))).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
++    await expect(setup(true).mark(teacher, addDays(today, -5))).rejects.toMatchObject({ code: 'CONFLICT' });
++  });
++});
++
++describe('school breaks', () => {
++  it('refuses attendance on a public holiday and says which one', async () => {
++    const { service, mark, today } = setup();
++    const holiday = addDays(today, -10);
++    await service.createBreak(admin, { name: 'Independence Day', type: 'PUBLIC_HOLIDAY', startDate: holiday }, ctx);
++    await expect(mark(teacher, holiday)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
++    expect((await mark(teacher, addDays(holiday, 1))).saved).toBe(2);
++  });
++
++  it('refuses a break over days that already have marks unless the admin asks to clear them', async () => {
++    const { service, mark, today, marks } = setup();
++    const day = addDays(today, -12);
++    await mark(teacher, day);
++    await expect(service.createBreak(admin, { name: 'Closure', type: 'OTHER', startDate: day }, ctx)).rejects.toMatchObject({ code: 'CONFLICT' });
++    const created = await service.createBreak(admin, { name: 'Closure', type: 'OTHER', startDate: day, clearMarks: true }, ctx);
++    expect(created.endDate).toBe(day);
++    expect(marks.filter((m) => m.date === day)).toEqual([]);
++  });
++
++  it('rejects an end date before the start and a break that is far too long', async () => {
++    const { service, today } = setup();
++    await expect(service.createBreak(admin, { name: 'Bad', type: 'OTHER', startDate: today, endDate: addDays(today, -1) }, ctx)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
++    await expect(service.createBreak(admin, { name: 'Long', type: 'TERM_BREAK', startDate: today, endDate: addDays(today, 200) }, ctx)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
++  });
++
++  it('lets attendance be taken again once the break is removed', async () => {
++    const { service, mark, today } = setup();
++    const day = addDays(today, -9);
++    const b = await service.createBreak(admin, { name: 'Closure', type: 'OTHER', startDate: day }, ctx);
++    await expect(mark(teacher, day)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
++    await service.deleteBreak(admin, b.id, ctx);
++    expect(await service.listBreaks({})).toEqual([]);
++    expect((await mark(teacher, day)).saved).toBe(2);
++  });
++});
++
++describe('attendance calendar', () => {
++  it('lists every day from the first day of the term and counts what is still unmarked', async () => {
++    const { service, mark, today, start } = setup();
++    const holiday = addDays(today, -7);
++    await service.createBreak(admin, { name: 'Holiday', type: 'PUBLIC_HOLIDAY', startDate: holiday }, ctx);
++    await mark(teacher, addDays(today, -3));
++    const cal = await service.calendar(teacher, 'arm1', 'term1');
++
++    expect(cal.days[0]?.date).toBe(start);
++    expect(cal.days.at(-1)?.date).toBe(today);
++    expect(cal.days.find((d) => d.date === holiday)).toMatchObject({ state: 'BREAK', marked: false });
++    expect(cal.days.find((d) => d.date === addDays(today, -3))?.marked).toBe(true);
++    expect(cal.schoolDays).toBe(cal.days.filter((d) => d.state === 'SCHOOL_DAY').length);
++    expect(cal.unmarked).toBe(cal.schoolDays - cal.marked);
++    expect(cal.days.every((d) => d.state !== 'WEEKEND' || d.weekday >= 6)).toBe(true);
++  });
++});
+-- 
+2.43.0
+

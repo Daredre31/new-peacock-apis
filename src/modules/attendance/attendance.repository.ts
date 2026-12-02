@@ -5,11 +5,14 @@ export const ATTENDANCE_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'EXCUSED'] as c
 export type AttendanceStatus = (typeof ATTENDANCE_STATUSES)[number];
 export const STAFF_ATTENDANCE_STATUSES = ['PRESENT', 'ABSENT', 'LATE', 'ON_LEAVE'] as const;
 export type StaffAttendanceStatus = (typeof STAFF_ATTENDANCE_STATUSES)[number];
+export const BREAK_TYPES = ['PUBLIC_HOLIDAY', 'TERM_BREAK', 'OTHER'] as const;
+export type BreakType = (typeof BREAK_TYPES)[number];
 
 // Dates are plain YYYY-MM-DD strings: a school day has no time zone.
 interface AttendanceDocument { studentId: Types.ObjectId; classArmId: Types.ObjectId; date: string; status: AttendanceStatus; markedBy: Types.ObjectId }
 interface NoticeDocument { studentId: Types.ObjectId; parentId: Types.ObjectId; fromDate: string; toDate: string; reason: string; createdAt: Date }
 interface StaffAttendanceDocument { staffId: Types.ObjectId; date: string; status: StaffAttendanceStatus; markedBy: Types.ObjectId }
+interface BreakDocument { name: string; type: BreakType; startDate: string; endDate: string; createdBy: Types.ObjectId }
 type Row<T> = T & { _id: Types.ObjectId };
 
 const attendanceSchema = new mongoose.Schema<AttendanceDocument>(
@@ -51,6 +54,20 @@ const staffSchema = new mongoose.Schema<StaffAttendanceDocument>(
 staffSchema.index({ staffId: 1, date: 1 }, { unique: true });
 staffSchema.index({ date: 1 });
 
+const breakSchema = new mongoose.Schema<BreakDocument>(
+  {
+    name: { type: String, required: true, trim: true, maxlength: 80 },
+    type: { type: String, enum: BREAK_TYPES, required: true },
+    startDate: { type: String, required: true },
+    endDate: { type: String, required: true },
+    createdBy: { type: mongoose.Schema.Types.ObjectId, required: true },
+  },
+  { timestamps: true, versionKey: false },
+);
+breakSchema.index({ startDate: 1, endDate: 1 });
+
+const BreakModel: Model<BreakDocument> =
+  (mongoose.models.SchoolBreak as Model<BreakDocument> | undefined) ?? mongoose.model<BreakDocument>('SchoolBreak', breakSchema);
 const AttendanceModel: Model<AttendanceDocument> =
   (mongoose.models.Attendance as Model<AttendanceDocument> | undefined) ?? mongoose.model<AttendanceDocument>('Attendance', attendanceSchema);
 const NoticeModel: Model<NoticeDocument> =
@@ -60,6 +77,7 @@ const StaffAttendanceModel: Model<StaffAttendanceDocument> =
 
 export interface AttendanceRecord { id: string; studentId: string; classArmId: string; date: string; status: AttendanceStatus; markedBy: string }
 export interface NoticeRecord { id: string; studentId: string; parentId: string; fromDate: string; toDate: string; reason: string; createdAt: Date }
+export interface BreakRecord { id: string; name: string; type: BreakType; startDate: string; endDate: string }
 export interface StaffAttendanceRecord { id: string; staffId: string; date: string; status: StaffAttendanceStatus; markedBy: string }
 
 const OBJECT_ID = /^[a-f0-9]{24}$/;
@@ -268,7 +286,46 @@ async function lowAttendance(
     .slice(0, limit);
 }
 
+const toBreak = (r: Row<BreakDocument>): BreakRecord => ({ id: r._id.toString(), name: r.name, type: r.type, startDate: r.startDate, endDate: r.endDate });
+
+/** Breaks that touch the range at any point. No range: all of them. */
+async function listBreaks(from?: string, to?: string): Promise<BreakRecord[]> {
+  const query: Record<string, unknown> = {};
+  if (to) query.startDate = { $lte: to };
+  if (from) query.endDate = { $gte: from };
+  return (await BreakModel.find(query).sort({ startDate: 1 }).limit(500).lean<Row<BreakDocument>[]>()).map(toBreak);
+}
+async function findBreakOn(date: string): Promise<BreakRecord | null> {
+  const row = await BreakModel.findOne({ startDate: { $lte: date }, endDate: { $gte: date } }).sort({ startDate: 1 }).lean<Row<BreakDocument>>();
+  return row ? toBreak(row) : null;
+}
+async function findBreak(id: string): Promise<BreakRecord | null> {
+  if (!OBJECT_ID.test(id)) return null;
+  const row = await BreakModel.findById(id).lean<Row<BreakDocument>>();
+  return row ? toBreak(row) : null;
+}
+async function createBreak(data: { name: string; type: BreakType; startDate: string; endDate: string }, createdBy: string): Promise<BreakRecord> {
+  const row = await BreakModel.create({ ...data, createdBy });
+  return toBreak(row.toObject() as Row<BreakDocument>);
+}
+async function updateBreak(id: string, patch: Partial<{ name: string; type: BreakType; startDate: string; endDate: string }>): Promise<BreakRecord | null> {
+  const row = await BreakModel.findByIdAndUpdate(id, { $set: patch }, { new: true }).lean<Row<BreakDocument>>();
+  return row ? toBreak(row) : null;
+}
+async function deleteBreak(id: string): Promise<boolean> {
+  return (await BreakModel.deleteOne({ _id: id })).deletedCount === 1;
+}
+/** How many student marks exist on these days, and removing them. */
+const countMarks = (from: string, to: string): Promise<number> => AttendanceModel.countDocuments({ date: { $gte: from, $lte: to } });
+async function clearMarks(from: string, to: string): Promise<number> {
+  return (await AttendanceModel.deleteMany({ date: { $gte: from, $lte: to } })).deletedCount;
+}
+/** The days in the range on which this class arm has been marked. */
+const markedDates = async (classArmId: string, from: string, to: string): Promise<string[]> =>
+  AttendanceModel.distinct('date', { classArmId, date: { $gte: from, $lte: to } });
+
 export const attendanceRepository = {
+  listBreaks, findBreakOn, findBreak, createBreak, updateBreak, deleteBreak, countMarks, clearMarks, markedDates,
   upsertAttendance, listAttendance, summaryFor, markExcused, noticesCovering,
   createNotice, listNotices, upsertStaffAttendance,
    listStaffAttendance, summaryForMany,

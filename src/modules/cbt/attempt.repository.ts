@@ -159,10 +159,16 @@ async function removeById(id: string, session: ClientSession): Promise<boolean> 
 
 /** After a pause: every attempt that was still running when it began gets the length of the pause added to its end time. */
 async function extendActive(examId: string, pausedAt: Date, pausedMs: number, session: ClientSession): Promise<number> {
-  const result = await AttemptModel.updateMany(
-    { examId, status: ATTEMPT_STATUS.IN_PROGRESS, startedAt: { $lt: pausedAt }, endsAt: { $gt: pausedAt } },
-    [{ $set: { endsAt: { $add: ['$endsAt', pausedMs] } } }],
-    { session },
+  // One plain update per attempt, with its own end time as part of the filter, so nothing is moved twice.
+  const running = await AttemptModel.find(
+    { examId, status: ATTEMPT_STATUS.IN_PROGRESS, startedAt: { $lt: pausedAt }, endsAt: { $gt: pausedAt } }, { endsAt: 1 }, { session },
+  ).limit(5000).lean<Row[]>();
+  if (running.length === 0) return 0;
+  const result = await AttemptModel.bulkWrite(
+    running.map((a) => ({
+      updateOne: { filter: { _id: a._id, endsAt: a.endsAt }, update: { $set: { endsAt: new Date(a.endsAt.getTime() + pausedMs) } } },
+    })),
+    { session, ordered: false },
   );
   return result.modifiedCount;
 }

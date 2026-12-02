@@ -1,0 +1,2985 @@
+From 9f2af1b0d53d4726b23abcf04e2e7119d188735f Mon Sep 17 00:00:00 2001
+From: Daredre <goodaredre@gmail.com>
+Date: Fri, 27 Nov 2026 05:17:03 +0000
+Subject: [PATCH 1/4] Report card, assessment versions and arm departments
+
+---
+ package.json                                  |   3 +-
+ scripts/backfill-assessment-versions.ts       |  38 +++
+ src/common/utils/image.ts                     |  24 ++
+ src/config/constants.ts                       |  13 +-
+ src/modules/academics/assignment.service.ts   |   3 +
+ src/modules/academics/structure.model.ts      |  10 +
+ src/modules/academics/structure.repository.ts |   9 +-
+ src/modules/academics/structure.schema.ts     |  13 +-
+ src/modules/academics/structure.service.ts    |  26 +-
+ src/modules/assessment/assessment.module.ts   |  57 ++++
+ .../assessment/assessment.repository.ts       | 133 ++++++++
+ src/modules/assessment/assessment.schema.ts   |  61 ++++
+ src/modules/assessment/assessment.service.ts  | 254 +++++++++++++++
+ src/modules/cbt/cbt.module.ts                 |   6 +-
+ src/modules/cbt/exam.service.ts               |  22 +-
+ src/modules/results/annualResults.service.ts  |  15 +-
+ src/modules/results/reportCard.pdf.ts         | 278 +++++++++++-----
+ src/modules/results/reportCard.repository.ts  | 135 +++++++-
+ src/modules/results/reportCards.service.ts    | 306 +++++++++++++++++-
+ src/modules/results/results.context.ts        |  15 +-
+ src/modules/results/results.engine.ts         |  15 +-
+ src/modules/results/results.module.ts         |  23 +-
+ src/modules/results/results.routes.ts         |  65 +++-
+ src/modules/results/results.schema.ts         |  76 ++++-
+ src/modules/results/results.service.ts        |  11 +-
+ src/modules/results/score.repository.ts       |  18 +-
+ src/modules/results/scores.import.ts          |   4 +-
+ src/modules/results/scores.plan.ts            |   8 +-
+ src/modules/results/scores.service.ts         |  18 +-
+ src/modules/results/studentResults.service.ts |  42 +--
+ src/modules/settings/assessment.ts            |  69 +++-
+ src/modules/settings/settings.module.ts       |   5 +-
+ src/modules/settings/settings.schema.ts       |   9 +-
+ src/modules/settings/settings.service.ts      |  28 +-
+ src/openapi/index.ts                          |   2 +
+ src/routes.ts                                 |  13 +-
+ tests/unit/assessment.test.ts                 | 126 ++++++++
+ 37 files changed, 1709 insertions(+), 244 deletions(-)
+ create mode 100644 scripts/backfill-assessment-versions.ts
+ create mode 100644 src/modules/assessment/assessment.module.ts
+ create mode 100644 src/modules/assessment/assessment.repository.ts
+ create mode 100644 src/modules/assessment/assessment.schema.ts
+ create mode 100644 src/modules/assessment/assessment.service.ts
+ create mode 100644 tests/unit/assessment.test.ts
+
+diff --git a/package.json b/package.json
+index 076214a..af488cb 100644
+--- a/package.json
++++ b/package.json
+@@ -17,7 +17,8 @@
+     "test:watch": "vitest",
+     "openapi:generate": "tsx scripts/generate-openapi.ts",
+     "openapi:check": "tsx scripts/generate-openapi.ts --check",
+-    "create-super-admin": "tsx scripts/create-super-admin.ts"
++    "create-super-admin": "tsx scripts/create-super-admin.ts",
++    "backfill:assessment": "tsx scripts/backfill-assessment-versions.ts"
+   },
+   "dependencies": {
+     "argon2": "^0.45.1",
+diff --git a/scripts/backfill-assessment-versions.ts b/scripts/backfill-assessment-versions.ts
+new file mode 100644
+index 0000000..fce226c
+--- /dev/null
++++ b/scripts/backfill-assessment-versions.ts
+@@ -0,0 +1,38 @@
++import { connectMongo, disconnectMongo } from '../src/config/db';
++import { sessionRepository } from '../src/modules/academics/session.repository';
++import { structureRepository } from '../src/modules/academics/structure.repository';
++import { assessmentRepository } from '../src/modules/assessment/assessment.repository';
++import { createAssessmentService } from '../src/modules/assessment/assessment.service';
++import { logAuditPort } from '../src/modules/audit/audit.port';
++import { scoreRepository } from '../src/modules/results/score.repository';
++import { settingsRepository } from '../src/modules/settings/settings.repository';
++
++const say = (text = ''): void => {
++  process.stdout.write(`${text}\n`);
++};
++
++/**
++ * Run once after deploying assessment versions. Safe to run again: it changes nothing that is already done.
++ *  1. Makes version 1 from the grading scale the school already uses.
++ *  2. Marks every score entered before versions existed as belonging to version 1.
++ * Until step 2 is done the app already treats such scores as version 1, so this only makes that explicit.
++ */
++async function main(): Promise<void> {
++  try {
++    await connectMongo();
++    const service = createAssessmentService({
++      repo: assessmentRepository, legacy: settingsRepository, sessions: sessionRepository, structure: structureRepository, scores: scoreRepository, audit: logAuditPort,
++    });
++    const original = await service.ensureOriginal();
++    say(`Version ${original.number} ("${original.name}") is in place: ${original.components.map((c) => `${c.key} /${c.max}`).join(', ')}.`);
++    const pinned = await scoreRepository.pinUnpinned(original.id);
++    say(`${pinned} score(s) were marked as version ${original.number}.`);
++  } catch (err) {
++    process.stderr.write(`Backfill failed: ${err instanceof Error ? err.message : String(err)}\n`);
++    process.exitCode = 1;
++  } finally {
++    await disconnectMongo();
++  }
++}
++
++void main();
+diff --git a/src/common/utils/image.ts b/src/common/utils/image.ts
+index e6f630e..018efca 100644
+--- a/src/common/utils/image.ts
++++ b/src/common/utils/image.ts
+@@ -1,3 +1,5 @@
++import { logger } from './logger';
++
+ /**
+  * Works out the real type of an uploaded image from its first bytes.
+  * The filename and the Content-Type header come from the client, so they prove nothing.
+@@ -50,3 +52,25 @@ export function normalizeImageFileName(raw: string): string | null {
+   const name = base.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, '-');
+   return IMAGE_FILE_NAME.test(name) ? name : null;
+ }
++
++
++const MAX_FETCH_BYTES = 3 * 1024 * 1024;
++
++/**
++ * Downloads a stored picture (a logo, a signature) so a PDF can embed it. Only https, short timeout, small size,
++ * and only a PNG or JPEG, because that is all PDFKit can draw. Returns null on any problem, so a document
++ * is still printed, just without the picture.
++ */
++export async function fetchPdfImage(url: string | null): Promise<Buffer | null> {
++  if (!url || !url.startsWith('https://')) return null;
++  try {
++    const res = await fetch(url, { signal: AbortSignal.timeout(4_000) });
++    if (!res.ok) return null;
++    const bytes = Buffer.from(await res.arrayBuffer());
++    const type = detectImageType(bytes);
++    return bytes.length <= MAX_FETCH_BYTES && (type === 'png' || type === 'jpeg') ? bytes : null;
++  } catch (err) {
++    logger.warn({ err }, 'could not load a picture for a PDF');
++    return null;
++  }
++}
+diff --git a/src/config/constants.ts b/src/config/constants.ts
+index 03ddf0f..f5f17bf 100644
+--- a/src/config/constants.ts
++++ b/src/config/constants.ts
+@@ -78,6 +78,11 @@ export const PERMISSIONS = {
+   'scores:enter': [TE], // grid, CSV import, submit for moderation
+   'report-cards:compile': [TE],
+   'report-cards:read': [SA, AD, PA, ST],
++  'report-cards:view': ALL_ROLES, // one card as JSON or PDF (service: the class teacher, an admin, or the student's own parents; parents and students see published cards only)
++  'report-cards:generate': [SA, AD, TE], // build the cards of a class (service: a teacher only for the class they lead)
++  'report-cards:comment': [SA, AD, TE], // class teacher's comment (teacher) and principal's comment (admins)
++  'report-templates:read': [SA, AD, TE],
++  'report-templates:write': [SA, AD],
+   'results:read': [SA, AD, TE, PA, ST], // published results (service: scoped)
+   'results:moderate': [AD],
+   'results:publish': [AD],
+@@ -152,7 +157,11 @@ export const PERMISSIONS = {
+   'settings:write': [SA],
+   'branding:write': [SA, AD], // logo, signature, stamp, motto, address and contacts shown on every printed document
+   'grading-scale:read': [SA, AD, TE],
+-  'grading-scale:write': [SA],
++  'grading-scale:write': [SA, AD],
++  'assessment:read': [SA, AD, TE],
++  'assessment:configure': [SA, AD], // draft versions of the score components and grade bands
++  'assessment:activate': [SA, AD],
++  'assessment:reprocess': [SA], // move unfinished scores onto another version
+   'uploads:presign': ALL_ROLES,
+     'tasks:own': [ST], // a student's own task list and analytics
+      'results:sheet': [SA, AD],
+@@ -167,7 +176,7 @@ export type Permission = keyof typeof PERMISSIONS;
+  * Everything else is refused, including every write. Receipts are not listed because students never had
+  * access to them: fees belong to the parent account.
+  */
+-export const READ_ONLY_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>(['session:self', 'students:read', 'results:read', 'report-cards:read']);
++export const READ_ONLY_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>(['session:self', 'students:read', 'results:read', 'report-cards:read', 'report-cards:view', 'report-templates:read', 'assessment:read']);
+ 
+ export function can(role: Role, permission: Permission): boolean {
+   if (!Object.hasOwn(PERMISSIONS, permission)) return false;
+diff --git a/src/modules/academics/assignment.service.ts b/src/modules/academics/assignment.service.ts
+index 4a6bee9..f839283 100644
+--- a/src/modules/academics/assignment.service.ts
++++ b/src/modules/academics/assignment.service.ts
+@@ -80,6 +80,9 @@ export function createAssignmentService(deps: AssignmentServiceDeps) {
+       if (!parentClass?.subjectIds.includes(input.subjectId)) {
+         throw fail('subjectId', 'This class does not offer that subject. Add it to the class first');
+       }
++      if (arm.subjectIds.length > 0 && !arm.subjectIds.includes(input.subjectId)) {
++        throw fail('subjectId', 'This class arm does not study that subject. Add it to the arm first');
++      }
+ 
+       const session = input.sessionId ? await sessions.findSession(input.sessionId) : await sessions.findCurrentSession();
+       if (!session) throw fail('sessionId', input.sessionId ? 'Session not found' : 'There is no current session');
+diff --git a/src/modules/academics/structure.model.ts b/src/modules/academics/structure.model.ts
+index 70ad3fe..faa4d85 100644
+--- a/src/modules/academics/structure.model.ts
++++ b/src/modules/academics/structure.model.ts
+@@ -14,6 +14,10 @@ export interface ClassArmDocument {
+   name: string;
+   /** Set in step 7 (teaching assignments). */
+   classTeacherId?: Types.ObjectId | null;
++  /** What the arm is called on report cards, for example Science, Art or Commercial. The school decides the names. */
++  department?: string | null;
++  /** The subjects this arm studies, a subset of what its class offers. Empty: the arm takes whatever subjects it has teachers for. */
++  subjectIds?: Types.ObjectId[];
+   createdAt: Date;
+   updatedAt: Date;
+ }
+@@ -48,6 +52,12 @@ const armSchema = new mongoose.Schema<ClassArmDocument>(
+     classId: { type: mongoose.Schema.Types.ObjectId, ref: 'Class', required: true },
+     name: { type: String, required: true, trim: true, maxlength: 20 },
+     classTeacherId: { type: mongoose.Schema.Types.ObjectId, default: null },
++    department: { type: String, default: null, trim: true, maxlength: 40 },
++    subjectIds: {
++      type: [mongoose.Schema.Types.ObjectId],
++      default: [],
++      validate: { validator: (ids: unknown[]) => ids.length <= 60, message: 'Too many subjects' },
++    },
+   },
+   { timestamps: true, versionKey: false },
+ );
+diff --git a/src/modules/academics/structure.repository.ts b/src/modules/academics/structure.repository.ts
+index 2dfd31c..8827972 100644
+--- a/src/modules/academics/structure.repository.ts
++++ b/src/modules/academics/structure.repository.ts
+@@ -23,6 +23,9 @@ export interface ArmRecord {
+   classId: string;
+   name: string;
+   classTeacherId: string | null;
++  department: string | null;
++  /** Empty when the arm has no subject list of its own. */
++  subjectIds: string[];
+ }
+ export interface SubjectRecord {
+   id: string;
+@@ -56,6 +59,8 @@ const toArm = (r: Row<ClassArmDocument>): ArmRecord => ({
+   classId: r.classId.toString(),
+   name: r.name,
+   classTeacherId: r.classTeacherId ? r.classTeacherId.toString() : null,
++  department: r.department ?? null,
++  subjectIds: (r.subjectIds ?? []).map(String),
+ });
+ const toSubject = (r: Row<SubjectDocument>): SubjectRecord => ({
+   id: r._id.toString(),
+@@ -131,12 +136,12 @@ async function findArmByName(classId: string, name: string): Promise<ArmRecord |
+   return row ? toArm(row) : null;
+ }
+ 
+-async function createArm(data: { classId: string; name: string }): Promise<ArmRecord> {
++async function createArm(data: { classId: string; name: string; department?: string | null; subjectIds?: string[] }): Promise<ArmRecord> {
+   const doc = await ClassArmModel.create(data);
+   return toArm(doc.toObject() as Row<ClassArmDocument>);
+ }
+ 
+-async function updateArm(id: string, patch: { name: string }): Promise<ArmRecord | null> {
++async function updateArm(id: string, patch: Partial<{ name: string; department: string | null; subjectIds: string[] }>): Promise<ArmRecord | null> {
+   const row = await ClassArmModel.findByIdAndUpdate(id, { $set: patch }, { new: true, runValidators: true }).lean<Row<ClassArmDocument>>();
+   return row ? toArm(row) : null;
+ }
+diff --git a/src/modules/academics/structure.schema.ts b/src/modules/academics/structure.schema.ts
+index b15cd56..43b581c 100644
+--- a/src/modules/academics/structure.schema.ts
++++ b/src/modules/academics/structure.schema.ts
+@@ -37,10 +37,13 @@ export const listArmsQuery = z.object({
+ });
+ export const listArmsSchemas = { query: listArmsQuery };
+ 
+-const createArmBody = z.object({ classId: objectId, name: armName });
++const department = z.string().trim().min(2).max(40).nullable();
++const armSubjects = z.array(objectId).max(60);
++const createArmBody = z.object({ classId: objectId, name: armName, department: department.optional(), subjectIds: armSubjects.optional() });
+ export const createArmSchemas = { body: createArmBody };
+ 
+-const updateArmBody = z.object({ name: armName });
++const updateArmBody = z.object({ name: armName.optional(), department: department.optional(), subjectIds: armSubjects.optional() })
++  .refine((b) => Object.values(b).some((v) => v !== undefined), { message: 'Nothing to update', path: ['name'] });
+ export const updateArmSchemas = { params: idParams, body: updateArmBody };
+ 
+ // ---- subjects
+@@ -69,6 +72,8 @@ const armView = z.object({
+   name: z.string(),
+   displayName: z.string(),
+   classTeacherId: z.string().nullable(),
++  department: z.string().nullable().describe('Printed on the report card, for example Science'),
++  subjectIds: z.array(z.string()).describe('The subjects this arm studies. Empty: whatever subjects it has teachers for'),
+ });
+ const subjectView = z.object({ id: z.string(), name: z.string(), code: z.string() });
+ 
+@@ -82,8 +87,8 @@ export function registerStructureOperations(registry: OpenApiRegistry): void {
+   registry.register({ method: 'patch', path: '/classes/{id}', operationId: 'updateClass', summary: 'Change a class name, level or subject list', tags, roles: write, request: { params: idParams, body: updateClassBody }, success: { status: 200, description: 'Updated', data: classView }, errors: ['NOT_FOUND', 'CONFLICT'] });
+ 
+   registry.register({ method: 'get', path: '/class-arms', operationId: 'listClassArms', summary: 'List class arms, optionally for one class', tags, roles: ALL_ROLES, request: { query: listArmsQuery }, success: page(armView, 'A page of class arms') });
+-  registry.register({ method: 'post', path: '/class-arms', operationId: 'createClassArm', summary: 'Create an arm, for example JSS1 A', tags, roles: write, request: { body: createArmBody }, success: { status: 201, description: 'Created', data: armView }, errors: ['CONFLICT'] });
+-  registry.register({ method: 'patch', path: '/class-arms/{id}', operationId: 'updateClassArm', summary: 'Rename an arm', tags, roles: write, request: { params: idParams, body: updateArmBody }, success: { status: 200, description: 'Updated', data: armView }, errors: ['NOT_FOUND', 'CONFLICT'] });
++  registry.register({ method: 'post', path: '/class-arms', operationId: 'createClassArm', summary: 'Create an arm, for example SS1 A. Optionally name its department (Science, Art, Commercial, or anything the school uses) and list the subjects it studies, which must be subjects the class offers', tags, roles: write, request: { body: createArmBody }, success: { status: 201, description: 'Created', data: armView }, errors: ['CONFLICT'] });
++  registry.register({ method: 'patch', path: '/class-arms/{id}', operationId: 'updateClassArm', summary: 'Rename an arm, set or clear its department name, or change the subjects it studies. Send department null to clear it', tags, roles: write, request: { params: idParams, body: updateArmBody }, success: { status: 200, description: 'Updated', data: armView }, errors: ['NOT_FOUND', 'CONFLICT'] });
+ 
+   registry.register({ method: 'get', path: '/subjects', operationId: 'listSubjects', summary: 'List subjects', tags, roles: ALL_ROLES, request: { query: listSubjectsQuery }, success: page(subjectView, 'A page of subjects') });
+   registry.register({ method: 'post', path: '/subjects', operationId: 'createSubject', summary: 'Create a subject', tags, roles: write, request: { body: createSubjectBody }, success: { status: 201, description: 'Created', data: subjectView }, errors: ['CONFLICT'] });
+diff --git a/src/modules/academics/structure.service.ts b/src/modules/academics/structure.service.ts
+index 8f5cc3c..8eef4a2 100644
+--- a/src/modules/academics/structure.service.ts
++++ b/src/modules/academics/structure.service.ts
+@@ -39,9 +39,21 @@ const armView = (arm: ArmRecord, className: string) => ({
+   name: arm.name,
+   displayName: `${className} ${arm.name}`,
+   classTeacherId: arm.classTeacherId,
++  department: arm.department,
++  subjectIds: arm.subjectIds,
+ });
+ export type ArmView = ReturnType<typeof armView>;
+ 
++/** An arm can only study subjects its class offers. */
++function assertClassOffers(offered: string[], subjectIds: string[]): string[] {
++  const unique = [...new Set(subjectIds)];
++  const notOffered = unique.filter((id) => !offered.includes(id));
++  if (notOffered.length > 0) {
++    throw new AppError('VALIDATION_ERROR', { details: notOffered.slice(0, 50).map((id) => ({ field: 'subjectIds', issue: `The class does not offer subject ${id}. Add it to the class first` })) });
++  }
++  return unique;
++}
++
+ export function createStructureService(deps: { audit: AuditPort }) {
+   const log = (
+     action: string,
+@@ -118,21 +130,27 @@ export function createStructureService(deps: { audit: AuditPort }) {
+       return { items: await armsWithClassNames(items), total };
+     },
+ 
+-    async createArm(input: { classId: string; name: string }, actor: Actor, ctx: Context): Promise<ArmView> {
++    async createArm(input: { classId: string; name: string; department?: string | null | undefined; subjectIds?: string[] | undefined }, actor: Actor, ctx: Context): Promise<ArmView> {
+       const parent = await repo.findClass(input.classId);
+       if (!parent) throw fail('classId', 'Class not found');
++      const subjectIds = input.subjectIds ? assertClassOffers(parent.subjectIds, input.subjectIds) : [];
+ 
+-      const created = await guarded(() => repo.createArm(input), 'This class already has an arm with that name');
++      const created = await guarded(() => repo.createArm({ classId: input.classId, name: input.name, department: input.department ?? null, subjectIds }), 'This class already has an arm with that name');
+       const view = armView(created, parent.name);
+       await log('CLASS_ARM_CREATED', 'classArm', actor, ctx, created.id, null, view);
+       return view;
+     },
+ 
+-    async updateArm(id: string, patch: { name: string }, actor: Actor, ctx: Context): Promise<ArmView> {
++    async updateArm(id: string, patch: { name?: string | undefined; department?: string | null | undefined; subjectIds?: string[] | undefined }, actor: Actor, ctx: Context): Promise<ArmView> {
+       const before = await repo.findArm(id);
+       if (!before) throw new AppError('NOT_FOUND');
++      const next = {
++        ...(patch.name !== undefined && { name: patch.name }),
++        ...(patch.department !== undefined && { department: patch.department }),
++        ...(patch.subjectIds !== undefined && { subjectIds: assertClassOffers((await repo.findClass(before.classId))?.subjectIds ?? [], patch.subjectIds) }),
++      };
+ 
+-      const after = await guarded(() => repo.updateArm(id, patch), 'This class already has an arm with that name');
++      const after = await guarded(() => repo.updateArm(id, next), 'This class already has an arm with that name');
+       if (!after) throw new AppError('NOT_FOUND');
+ 
+       const [view] = await armsWithClassNames([after]);
+diff --git a/src/modules/assessment/assessment.module.ts b/src/modules/assessment/assessment.module.ts
+new file mode 100644
+index 0000000..e6348af
+--- /dev/null
++++ b/src/modules/assessment/assessment.module.ts
+@@ -0,0 +1,57 @@
++import { Router } from 'express';
++import { authorize } from '../../common/middleware/authorize';
++import { validate, type Validated } from '../../common/middleware/validate';
++import { sendCreated, sendSuccess } from '../../common/utils/apiResponse';
++import { contextOf, requireUser } from '../../common/utils/request';
++import { sessionRepository } from '../academics/session.repository';
++import { structureRepository } from '../academics/structure.repository';
++import type { AuditService } from '../audit/audit.service';
++import type { AuthModule } from '../auth/auth.module';
++import { scoreRepository } from '../results/score.repository';
++import { settingsRepository } from '../settings/settings.repository';
++import { assessmentRepository } from './assessment.repository';
++import { activateVersionSchemas, activeSchemas, createVersionSchemas, idSchemas, reprocessSchemas, updateVersionSchemas } from './assessment.schema';
++import { createAssessmentService } from './assessment.service';
++
++export function createAssessmentModule(deps: { audit: AuditService; auth: AuthModule }) {
++  const auth = deps.auth.middleware.authenticate;
++  const service = createAssessmentService({
++    repo: assessmentRepository, legacy: settingsRepository, sessions: sessionRepository, structure: structureRepository, scores: scoreRepository, audit: deps.audit,
++  });
++
++  const router = Router();
++  router.get('/assessment/versions', auth, authorize('assessment:read'), validate({}), async (_req, res) => {
++    sendSuccess(res, await service.list());
++  });
++  router.post('/assessment/versions', auth, authorize('assessment:configure'), validate(createVersionSchemas), async (req, res) => {
++    const { body } = req.validated as Validated<typeof createVersionSchemas>;
++    sendCreated(res, await service.create(requireUser(req), body, contextOf(req)));
++  });
++  router.get('/assessment/versions/:id', auth, authorize('assessment:read'), validate(idSchemas), async (req, res) => {
++    const { params } = req.validated as Validated<typeof idSchemas>;
++    sendSuccess(res, await service.get(params.id));
++  });
++  router.put('/assessment/versions/:id', auth, authorize('assessment:configure'), validate(updateVersionSchemas), async (req, res) => {
++    const { params, body } = req.validated as Validated<typeof updateVersionSchemas>;
++    sendSuccess(res, await service.update(requireUser(req), params.id, body, contextOf(req)));
++  });
++  router.delete('/assessment/versions/:id', auth, authorize('assessment:configure'), validate(idSchemas), async (req, res) => {
++    const { params } = req.validated as Validated<typeof idSchemas>;
++    await service.remove(requireUser(req), params.id, contextOf(req));
++    sendSuccess(res, null);
++  });
++  router.post('/assessment/versions/:id/activate', auth, authorize('assessment:activate'), validate(activateVersionSchemas), async (req, res) => {
++    const { params, body } = req.validated as Validated<typeof activateVersionSchemas>;
++    sendSuccess(res, await service.activate(requireUser(req), params.id, body.effectiveTermId, contextOf(req)));
++  });
++  router.get('/assessment/active', auth, authorize('assessment:read'), validate(activeSchemas), async (req, res) => {
++    const { query } = req.validated as Validated<typeof activeSchemas>;
++    sendSuccess(res, query.classArmId ? await service.forArmTerm(query.classArmId, query.termId) : await service.forTerm(query.termId));
++  });
++  router.post('/assessment/reprocess', auth, authorize('assessment:reprocess'), validate(reprocessSchemas), async (req, res) => {
++    const { body } = req.validated as Validated<typeof reprocessSchemas>;
++    sendSuccess(res, await service.reprocess(requireUser(req), body, contextOf(req)));
++  });
++
++  return { router, service };
++}
+diff --git a/src/modules/assessment/assessment.repository.ts b/src/modules/assessment/assessment.repository.ts
+new file mode 100644
+index 0000000..e615b20
+--- /dev/null
++++ b/src/modules/assessment/assessment.repository.ts
+@@ -0,0 +1,133 @@
++import mongoose, { type Model, type Types } from 'mongoose';
++import type { AssessmentComponent, GradeBand } from '../settings/assessment';
++
++export const VERSION_STATUS = { DRAFT: 'DRAFT', ACTIVE: 'ACTIVE' } as const;
++export type VersionStatus = (typeof VERSION_STATUS)[keyof typeof VERSION_STATUS];
++
++interface VersionDocument {
++  number: number; name: string; status: VersionStatus;
++  components: Required<AssessmentComponent>[]; bands: GradeBand[]; caTotal: number; examTotal: number;
++  /** Empty: the whole school. Otherwise only these classes. */
++  classIds: Types.ObjectId[];
++  /** The first term the version applies to. Null only for the original version, which applies to every term. */
++  effectiveTermId: Types.ObjectId | null; effectiveFrom: Date | null;
++  notes: string | null;
++  createdBy: Types.ObjectId | null; activatedBy: Types.ObjectId | null; activatedAt: Date | null;
++  createdAt: Date; updatedAt: Date;
++}
++type Row = VersionDocument & { _id: Types.ObjectId };
++
++const schema = new mongoose.Schema<VersionDocument>(
++  {
++    number: { type: Number, required: true },
++    name: { type: String, required: true, trim: true, maxlength: 80 },
++    status: { type: String, enum: Object.values(VERSION_STATUS), default: VERSION_STATUS.DRAFT },
++    components: { type: mongoose.Schema.Types.Mixed, default: [] },
++    bands: { type: mongoose.Schema.Types.Mixed, default: [] },
++    caTotal: { type: Number, default: 0 },
++    examTotal: { type: Number, default: 0 },
++    classIds: { type: [mongoose.Schema.Types.ObjectId], default: [] },
++    effectiveTermId: { type: mongoose.Schema.Types.ObjectId, default: null },
++    effectiveFrom: { type: Date, default: null },
++    notes: { type: String, default: null, maxlength: 500 },
++    createdBy: { type: mongoose.Schema.Types.ObjectId, default: null },
++    activatedBy: { type: mongoose.Schema.Types.ObjectId, default: null },
++    activatedAt: { type: Date, default: null },
++  },
++  { timestamps: true, versionKey: false, minimize: false },
++);
++schema.index({ number: 1 }, { unique: true });
++schema.index({ status: 1, effectiveFrom: -1 });
++
++const VersionModel: Model<VersionDocument> =
++  (mongoose.models.AssessmentVersion as Model<VersionDocument> | undefined) ?? mongoose.model<VersionDocument>('AssessmentVersion', schema);
++
++export interface VersionRecord {
++  id: string; number: number; name: string; status: VersionStatus;
++  components: Required<AssessmentComponent>[]; bands: GradeBand[]; caTotal: number; examTotal: number;
++  classIds: string[]; effectiveTermId: string | null; effectiveFrom: Date | null; notes: string | null; activatedAt: Date | null;
++}
++export interface VersionContent {
++  name: string; components: Required<AssessmentComponent>[]; bands: GradeBand[]; caTotal: number; examTotal: number; classIds: string[]; notes: string | null;
++}
++
++const OBJECT_ID = /^[a-f0-9]{24}$/;
++const toRecord = (r: Row): VersionRecord => ({
++  id: r._id.toString(), number: r.number, name: r.name, status: r.status, components: r.components ?? [], bands: r.bands ?? [],
++  caTotal: r.caTotal ?? 0, examTotal: r.examTotal ?? 0, classIds: (r.classIds ?? []).map(String),
++  effectiveTermId: r.effectiveTermId?.toString() ?? null, effectiveFrom: r.effectiveFrom ?? null, notes: r.notes ?? null, activatedAt: r.activatedAt ?? null,
++});
++
++async function findById(id: string): Promise<VersionRecord | null> {
++  if (!OBJECT_ID.test(id)) return null;
++  const row = await VersionModel.findById(id).lean<Row>();
++  return row ? toRecord(row) : null;
++}
++const findByNumber = async (number: number): Promise<VersionRecord | null> => {
++  const row = await VersionModel.findOne({ number }).lean<Row>();
++  return row ? toRecord(row) : null;
++};
++const list = async (): Promise<VersionRecord[]> => (await VersionModel.find({}).sort({ number: -1 }).lean<Row[]>()).map(toRecord);
++const listActive = async (): Promise<VersionRecord[]> => (await VersionModel.find({ status: VERSION_STATUS.ACTIVE }).lean<Row[]>()).map(toRecord);
++const count = (): Promise<number> => VersionModel.countDocuments({});
++
++const fieldsOf = (c: VersionContent) => ({
++  name: c.name, components: c.components, bands: c.bands, caTotal: c.caTotal, examTotal: c.examTotal,
++  classIds: c.classIds, notes: c.notes,
++});
++
++/** A new draft, numbered after the highest number. Two admins creating at once cannot share a number: the unique index refuses the second, and it retries. */
++async function createDraft(content: VersionContent, createdBy: string): Promise<VersionRecord> {
++  for (let attempt = 0; attempt < 3; attempt += 1) {
++    const last = await VersionModel.findOne({}).sort({ number: -1 }).select({ number: 1 }).lean<{ number: number }>();
++    try {
++      const row = await VersionModel.create({ ...fieldsOf(content), number: (last?.number ?? 0) + 1, status: VERSION_STATUS.DRAFT, createdBy });
++      return toRecord(row.toObject() as Row);
++    } catch (err) {
++      if (typeof err === 'object' && err !== null && 'code' in err && err.code === 11000 && attempt < 2) continue;
++      throw err;
++    }
++  }
++  throw new Error('Could not number the assessment version');
++}
++
++/** The original version (number 1), made from the structure the school was already using. Safe to call twice. */
++async function createBase(content: VersionContent): Promise<VersionRecord> {
++  try {
++    const row = await VersionModel.create({ ...fieldsOf(content), number: 1, status: VERSION_STATUS.ACTIVE, activatedAt: new Date() });
++    return toRecord(row.toObject() as Row);
++  } catch (err) {
++    const existing = await findByNumber(1);
++    if (existing) return existing;
++    throw err;
++  }
++}
++
++async function updateDraft(id: string, content: Partial<VersionContent>): Promise<VersionRecord | null> {
++  const set = Object.fromEntries(Object.entries(fieldsOf(content as VersionContent)).filter(([, v]) => v !== undefined));
++  const row = await VersionModel.findOneAndUpdate({ _id: id, status: VERSION_STATUS.DRAFT }, { $set: set }, { new: true }).lean<Row>();
++  return row ? toRecord(row) : null;
++}
++
++/** Only a draft can be deleted. The filter makes the check and the delete one step. */
++async function removeDraft(id: string): Promise<boolean> {
++  const result = await VersionModel.deleteOne({ _id: id, status: VERSION_STATUS.DRAFT });
++  return result.deletedCount === 1;
++}
++
++async function activate(id: string, termId: string, from: Date, by: string): Promise<VersionRecord | null> {
++  const row = await VersionModel.findOneAndUpdate(
++    { _id: id, status: VERSION_STATUS.DRAFT },
++    { $set: { status: VERSION_STATUS.ACTIVE, effectiveTermId: termId, effectiveFrom: from, activatedBy: by, activatedAt: new Date() } },
++    { new: true },
++  ).lean<Row>();
++  return row ? toRecord(row) : null;
++}
++
++/** The old single grading scale, edited in place while the school still has only its original version. */
++async function replaceContent(id: string, content: VersionContent): Promise<VersionRecord | null> {
++  const row = await VersionModel.findByIdAndUpdate(id, { $set: fieldsOf(content) }, { new: true }).lean<Row>();
++  return row ? toRecord(row) : null;
++}
++
++export const assessmentRepository = { findById, findByNumber, list, listActive, count, createDraft, createBase, updateDraft, removeDraft, activate, replaceContent };
+diff --git a/src/modules/assessment/assessment.schema.ts b/src/modules/assessment/assessment.schema.ts
+new file mode 100644
+index 0000000..abe2c2e
+--- /dev/null
++++ b/src/modules/assessment/assessment.schema.ts
+@@ -0,0 +1,61 @@
++import { z } from 'zod';
++import { PERMISSIONS } from '../../config/constants';
++import type { OpenApiRegistry } from '../../openapi/registry';
++import { band, component } from '../settings/settings.schema';
++
++const objectId = z.string().regex(/^[a-f0-9]{24}$/);
++const idParams = z.object({ id: objectId });
++export const idSchemas = { params: idParams };
++
++/** A component of a version states its type, so nothing has to guess which part is the exam. */
++const versionComponent = component.extend({ type: z.enum(['CA', 'EXAM']), enabled: z.boolean().default(true) });
++const fields = {
++  components: z.array(versionComponent).min(1).max(12).optional(),
++  bands: z.array(band).min(2).max(12).optional(),
++  classIds: z.array(objectId).max(30).optional(),
++  caTotal: z.number().int().min(0).max(100).optional(),
++  examTotal: z.number().int().min(0).max(100).optional(),
++  notes: z.string().trim().max(500).nullable().optional(),
++};
++const createBody = z.object({ name: z.string().trim().min(2).max(80), copyFromId: objectId.optional(), ...fields }).strict();
++const updateBody = z.object({ name: z.string().trim().min(2).max(80).optional(), ...fields }).strict()
++  .refine((b) => Object.values(b).some((v) => v !== undefined), { message: 'Nothing to update', path: ['name'] });
++const activateBody = z.object({ effectiveTermId: objectId }).strict();
++const reprocessBody = z.object({ classArmId: objectId, termId: objectId, versionId: objectId, reason: z.string().trim().min(5).max(500) }).strict();
++const activeQuery = z.object({ termId: objectId, classArmId: objectId.optional() });
++
++export const createVersionSchemas = { body: createBody };
++export const updateVersionSchemas = { params: idParams, body: updateBody };
++export const activateVersionSchemas = { params: idParams, body: activateBody };
++export const reprocessSchemas = { body: reprocessBody };
++export const activeSchemas = { query: activeQuery };
++
++const componentView = z.object({ key: z.string(), name: z.string(), max: z.number(), type: z.enum(['CA', 'EXAM']), order: z.number().int(), enabled: z.boolean() });
++const bandView = z.object({ grade: z.string(), min: z.number(), remark: z.string() });
++const versionView = z.object({
++  id: z.string(), number: z.number().int(), name: z.string(), status: z.enum(['DRAFT', 'ACTIVE']),
++  components: z.array(componentView), bands: z.array(bandView), caTotal: z.number(), examTotal: z.number(),
++  classIds: z.array(z.string()), classes: z.array(z.object({ id: z.string(), name: z.string() })),
++  effectiveTerm: z.object({ id: z.string(), name: z.string() }).nullable(), notes: z.string().nullable(), activatedAt: z.string().nullable(),
++  issues: z.array(z.object({ field: z.string(), issue: z.string() })).describe('Empty when the structure is valid. A version with issues cannot be activated'),
++});
++const activeView = z.object({
++  components: z.array(componentView).describe('Only the components in use, in display order. These are the score entry fields'),
++  bands: z.array(bandView), versionId: z.string().optional(), version: z.number().int().optional(), caTotal: z.number().optional(), examTotal: z.number().optional(),
++});
++
++export function registerAssessmentOperations(registry: OpenApiRegistry): void {
++  const tags = ['assessment'];
++  const done = (data: z.ZodType, description = 'Done', status = 200) => ({ status, description, data });
++  const read = PERMISSIONS['assessment:read'];
++  const configure = PERMISSIONS['assessment:configure'];
++
++  registry.register({ method: 'get', path: '/assessment/versions', operationId: 'listAssessmentVersions', summary: 'Every assessment structure the school has had, newest first. Version 1 is the structure the school started with', tags, roles: read, success: done(z.array(versionView), 'The versions') });
++  registry.register({ method: 'post', path: '/assessment/versions', operationId: 'createAssessmentVersion', summary: 'Start a draft. It copies copyFromId (default: the structure in force today), and any field you send replaces the copy. A draft can be edited freely and is not used until activated', tags, roles: configure, request: { body: createBody }, success: done(versionView, 'Created', 201), errors: ['NOT_FOUND', 'VALIDATION_ERROR'] });
++  registry.register({ method: 'get', path: '/assessment/versions/{id}', operationId: 'getAssessmentVersion', summary: 'One version with its components, grade bands, classes and any issues that stop it being activated', tags, roles: read, request: { params: idParams }, success: done(versionView, 'The version'), errors: ['NOT_FOUND'] });
++  registry.register({ method: 'put', path: '/assessment/versions/{id}', operationId: 'updateAssessmentVersion', summary: 'Edit a draft: add, rename, reorder, enable or disable components, change maximums, CA/exam totals, grade bands or classes. An active version never changes', tags, roles: configure, request: { params: idParams, body: updateBody }, success: done(versionView, 'Saved'), errors: ['NOT_FOUND', 'CONFLICT', 'VALIDATION_ERROR'] });
++  registry.register({ method: 'delete', path: '/assessment/versions/{id}', operationId: 'deleteAssessmentVersion', summary: 'Delete a draft that was never activated', tags, roles: configure, request: { params: idParams }, success: done(z.null(), 'Deleted'), errors: ['NOT_FOUND', 'CONFLICT'] });
++  registry.register({ method: 'post', path: '/assessment/versions/{id}/activate', operationId: 'activateAssessmentVersion', summary: 'Make a valid draft the structure for every term from effectiveTermId on. Scores already entered keep the version they were entered under, so past results and report cards never change', tags, roles: PERMISSIONS['assessment:activate'], request: { params: idParams, body: activateBody }, success: done(versionView, 'Activated'), errors: ['NOT_FOUND', 'CONFLICT', 'VALIDATION_ERROR'] });
++  registry.register({ method: 'get', path: '/assessment/active', operationId: 'getActiveAssessment', summary: 'The structure that applies to a term, and to a class arm when classArmId is given (a class with scores keeps the version they were entered under). Use components to draw the score entry fields', tags, roles: read, request: { query: activeQuery }, success: done(activeView, 'The structure'), errors: ['NOT_FOUND'] });
++  registry.register({ method: 'post', path: '/assessment/reprocess', operationId: 'reprocessAssessment', summary: 'Super admin: move one class\'s unpublished scores in a term onto another active version. Refused for published or locked results and for scores that do not fit the new structure. The reason is audited', tags, roles: PERMISSIONS['assessment:reprocess'], request: { body: reprocessBody }, success: done(z.object({ moved: z.number().int(), version: z.number().int() }), 'Moved'), errors: ['NOT_FOUND', 'CONFLICT', 'VALIDATION_ERROR'] });
++}
+diff --git a/src/modules/assessment/assessment.service.ts b/src/modules/assessment/assessment.service.ts
+new file mode 100644
+index 0000000..8d413a8
+--- /dev/null
++++ b/src/modules/assessment/assessment.service.ts
+@@ -0,0 +1,254 @@
++import { AppError } from '../../common/errors/AppError';
++import { isDuplicateKeyError } from '../../common/utils/mongoErrors';
++import { sanitizeText } from '../../common/utils/text';
++import type { sessionRepository, TermRecord } from '../academics/session.repository';
++import type { structureRepository } from '../academics/structure.repository';
++import { recordSafely, type AuditPort } from '../audit/audit.port';
++import { totalOf } from '../results/results.engine';
++import type { scoreRepository, ScoreRecord } from '../results/score.repository';
++import {
++  DEFAULT_ASSESSMENT, activeComponents, assessmentIssues, caTotalOf, examTotalOf, normalizeComponents,
++  type AssessmentComponent, type AssessmentConfig, type GradeBand,
++} from '../settings/assessment';
++import { VERSION_STATUS, type assessmentRepository, type VersionContent, type VersionRecord } from './assessment.repository';
++
++interface Actor { id: string }
++interface Context { ip: string; requestId: string }
++export interface VersionInput {
++  name?: string | undefined; components?: AssessmentComponent[] | undefined; bands?: GradeBand[] | undefined;
++  classIds?: string[] | undefined; caTotal?: number | undefined; examTotal?: number | undefined; notes?: string | null | undefined;
++}
++
++/**
++ * The version that applies to a class in a term: among the active versions that have started by then and cover the class,
++ * the one that started latest. On the same start, a version for specific classes beats a whole-school one, then the higher number wins.
++ */
++export function pickVersion(versions: readonly VersionRecord[], classId: string | null, at: Date): VersionRecord | null {
++  const applicable = versions.filter((v) =>
++    v.status === VERSION_STATUS.ACTIVE && (v.effectiveFrom === null || v.effectiveFrom.getTime() <= at.getTime())
++    && (v.classIds.length === 0 || (classId !== null && v.classIds.includes(classId))));
++  applicable.sort((a, b) =>
++    (b.effectiveFrom?.getTime() ?? 0) - (a.effectiveFrom?.getTime() ?? 0)
++    || Number(b.classIds.length > 0) - Number(a.classIds.length > 0)
++    || b.number - a.number);
++  return applicable[0] ?? null;
++}
++
++/** What score entry, totals and report cards work from: the components in use, in order, and the bands. */
++export const configOf = (v: VersionRecord): AssessmentConfig => ({
++  components: activeComponents(v.components), bands: v.bands, versionId: v.id, version: v.number,
++  caTotal: caTotalOf(v.components), examTotal: examTotalOf(v.components),
++});
++
++const fail = (field: string, issue: string): AppError => new AppError('VALIDATION_ERROR', { details: [{ field, issue }] });
++
++export function createAssessmentService(deps: {
++  repo: typeof assessmentRepository;
++  /** The structure saved in the settings document before versions existed. It becomes version 1. */
++  legacy: { getAssessment(): Promise<AssessmentConfig | null> };
++  sessions: Pick<typeof sessionRepository, 'findTerm'>;
++  structure: Pick<typeof structureRepository, 'findArm' | 'classesByIds'>;
++  scores: Pick<typeof scoreRepository, 'forArmTerm' | 'anyExists' | 'saveMany'>;
++  audit: AuditPort;
++}) {
++  const { repo, legacy, sessions, structure, scores, audit } = deps;
++
++  const log = (action: string, actor: Actor, c: Context, entityId: string, extra: { metadata?: Record<string, unknown>; before?: Record<string, unknown> | null; after?: Record<string, unknown> | null }) =>
++    recordSafely(audit, { action, actorId: actor.id, entityType: 'assessmentVersion', entityId, ip: c.ip, requestId: c.requestId, ...extra });
++
++  /** Version 1: the structure the school was already using, made the first time anything needs it. */
++  async function base(): Promise<VersionRecord> {
++    const existing = await repo.findByNumber(1);
++    if (existing) return existing;
++    const old = (await legacy.getAssessment()) ?? DEFAULT_ASSESSMENT;
++    const components = normalizeComponents(old.components);
++    return repo.createBase({ name: 'Original structure', components, bands: old.bands, caTotal: caTotalOf(components), examTotal: examTotalOf(components), classIds: [], notes: null });
++  }
++
++  async function resolve(classId: string | null, at: Date): Promise<VersionRecord> {
++    const first = await base();
++    return pickVersion(await repo.listActive(), classId, at) ?? first;
++  }
++
++  /**
++   * The structure for one class in one term. Scores that already exist keep the version they were entered under, so changing the
++   * school's structure later never touches them. Scores from before versions existed belong to version 1.
++   */
++  async function configFor(args: { classId: string; term: TermRecord; pinnedVersionId: string | null; hasScores: boolean }): Promise<AssessmentConfig> {
++    if (args.pinnedVersionId) {
++      const pinned = await repo.findById(args.pinnedVersionId);
++      if (pinned) return configOf(pinned);
++    }
++    return configOf(args.hasScores ? await base() : await resolve(args.classId, args.term.startDate));
++  }
++
++  async function forArmTerm(armId: string, termId: string): Promise<AssessmentConfig> {
++    const [term, arm, docs] = await Promise.all([sessions.findTerm(termId), structure.findArm(armId), scores.forArmTerm(armId, termId)]);
++    if (!term || !arm) throw new AppError('NOT_FOUND');
++    return configFor({ classId: arm.classId, term, pinnedVersionId: docs.find((d) => d.configVersionId)?.configVersionId ?? null, hasScores: docs.length > 0 });
++  }
++
++  /** Builds what a version holds from a request, filling in what was not sent. */
++  async function contentFrom(input: VersionInput, from: VersionRecord | null): Promise<VersionContent> {
++    const components = normalizeComponents((input.components ?? from?.components ?? []).map((c) => ({ ...c, name: sanitizeText(c.name) })));
++    const classIds = [...new Set(input.classIds ?? from?.classIds ?? [])];
++    if (classIds.length > 0) {
++      const found = await structure.classesByIds(classIds);
++      const missing = classIds.filter((id) => !found.has(id));
++      if (missing.length > 0) throw new AppError('VALIDATION_ERROR', { details: missing.slice(0, 50).map((id) => ({ field: 'classIds', issue: `Class ${id} does not exist` })) });
++    }
++    const name = input.name !== undefined ? sanitizeText(input.name) : (from?.name ?? '');
++    if (!name) throw fail('name', 'Give the version a name');
++    return {
++      name, components, bands: input.bands ?? from?.bands ?? DEFAULT_ASSESSMENT.bands, classIds,
++      caTotal: input.caTotal ?? (input.components ? caTotalOf(components) : (from?.caTotal ?? caTotalOf(components))),
++      examTotal: input.examTotal ?? (input.components ? examTotalOf(components) : (from?.examTotal ?? examTotalOf(components))),
++      notes: input.notes !== undefined ? (input.notes === null ? null : sanitizeText(input.notes) || null) : (from?.notes ?? null),
++    };
++  }
++
++  async function view(v: VersionRecord) {
++    const [term, classes] = await Promise.all([v.effectiveTermId ? sessions.findTerm(v.effectiveTermId) : Promise.resolve(null), structure.classesByIds(v.classIds)]);
++    return {
++      id: v.id, number: v.number, name: v.name, status: v.status, components: v.components, bands: v.bands, caTotal: v.caTotal, examTotal: v.examTotal,
++      classIds: v.classIds, classes: v.classIds.flatMap((id) => { const c = classes.get(id); return c ? [{ id, name: c.name }] : []; }),
++      effectiveTerm: term ? { id: term.id, name: term.name } : null, notes: v.notes, activatedAt: v.activatedAt,
++      /** Empty means the version is valid and can be activated. */
++      issues: assessmentIssues(v),
++    };
++  }
++
++  async function draftOf(id: string): Promise<VersionRecord> {
++    const v = await repo.findById(id);
++    if (!v) throw new AppError('NOT_FOUND');
++    if (v.status !== VERSION_STATUS.DRAFT) throw new AppError('CONFLICT', { message: 'An active version never changes, because results depend on it. Create a new version instead.' });
++    return v;
++  }
++
++  return {
++    configFor, forArmTerm,
++    /** For the backfill script: makes version 1 if it does not exist yet. */
++    ensureOriginal: base,
++    /** The whole-school structure that applies from a term on. */
++    async forTerm(termId: string): Promise<AssessmentConfig> {
++      const term = await sessions.findTerm(termId);
++      if (!term) throw new AppError('NOT_FOUND');
++      return configOf(await resolve(null, term.startDate));
++    },
++    /** The whole-school structure in force today. */
++    current: async (): Promise<AssessmentConfig> => configOf(await resolve(null, new Date())),
++
++    async list() {
++      await base();
++      return Promise.all((await repo.list()).map(view));
++    },
++
++    async get(id: string) {
++      const v = await repo.findById(id);
++      if (!v) throw new AppError('NOT_FOUND');
++      return view(v);
++    },
++
++    /** A new draft. It starts as a copy of another version (default: the one in force today), so adding CA3 is one small edit. */
++    async create(actor: Actor, input: VersionInput & { copyFromId?: string | undefined; name: string }, c: Context) {
++      const source = input.copyFromId ? await repo.findById(input.copyFromId) : await resolve(null, new Date());
++      if (!source) throw new AppError('NOT_FOUND');
++      const created = await repo.createDraft(await contentFrom(input, source), actor.id);
++      await log('ASSESSMENT_VERSION_CREATED', actor, c, created.id, { metadata: { number: created.number, copiedFrom: source.number } });
++      return view(created);
++    },
++
++    async update(actor: Actor, id: string, input: VersionInput, c: Context) {
++      const before = await draftOf(id);
++      const updated = await repo.updateDraft(id, await contentFrom(input, before));
++      if (!updated) throw new AppError('CONFLICT', { message: 'This version was activated or deleted while you were editing it' });
++      await log('ASSESSMENT_VERSION_UPDATED', actor, c, id, { metadata: { number: updated.number }, before: { components: before.components, bands: before.bands, classIds: before.classIds }, after: { components: updated.components, bands: updated.bands, classIds: updated.classIds } });
++      return view(updated);
++    },
++
++    async remove(actor: Actor, id: string, c: Context): Promise<void> {
++      const v = await draftOf(id);
++      if (!(await repo.removeDraft(id))) throw new AppError('CONFLICT', { message: 'This version was activated while you were deleting it' });
++      await log('ASSESSMENT_VERSION_DELETED', actor, c, id, { metadata: { number: v.number } });
++    },
++
++    /** Makes a draft the structure for every term from `effectiveTermId` on. Scores already entered keep the version they were entered under. */
++    async activate(actor: Actor, id: string, effectiveTermId: string, c: Context) {
++      const v = await draftOf(id);
++      const issues = assessmentIssues(v);
++      if (issues.length > 0) throw new AppError('VALIDATION_ERROR', { message: 'This structure is not valid, so it cannot be activated', details: issues.slice(0, 50) });
++      const term = await sessions.findTerm(effectiveTermId);
++      if (!term) throw fail('effectiveTermId', 'That term does not exist');
++
++      const activated = await repo.activate(id, term.id, term.startDate, actor.id);
++      if (!activated) throw new AppError('CONFLICT', { message: 'This version was activated or deleted while you were working' });
++      await log('ASSESSMENT_VERSION_ACTIVATED', actor, c, id, {
++        metadata: { number: activated.number, effectiveTermId: term.id, effectiveTerm: term.name, components: activated.components.filter((x) => x.enabled).map((x) => x.key), classIds: activated.classIds },
++      });
++      return view(activated);
++    },
++
++    /**
++     * The older grading-scale calls. Until the school makes a second version they edit the original in place, exactly as before:
++     * the grade bands can change at any time, and the components only while no score exists.
++     */
++    async replaceOriginal(actor: Actor, config: AssessmentConfig, c: Context): Promise<AssessmentConfig> {
++      const original = await base();
++      if ((await repo.count()) > 1) {
++        throw new AppError('CONFLICT', { message: 'The school now has several assessment versions. Manage them under /assessment/versions.' });
++      }
++      const components = normalizeComponents(config.components);
++      const content: VersionContent = {
++        name: original.name, components, bands: config.bands, caTotal: caTotalOf(components), examTotal: examTotalOf(components), classIds: [], notes: original.notes,
++      };
++      const issues = assessmentIssues(content);
++      if (issues.length > 0) throw new AppError('VALIDATION_ERROR', { details: issues });
++      if (JSON.stringify(original.components) !== JSON.stringify(components) && (await scores.anyExists())) {
++        throw new AppError('CONFLICT', { message: 'Scores already exist, so the score components cannot change here. Create a new version under /assessment/versions to change them for a later term. You can still change the grade bands.' });
++      }
++      const saved = await repo.replaceContent(original.id, content);
++      if (!saved) throw new AppError('NOT_FOUND');
++      await log('GRADING_SCALE_CHANGED', actor, c, saved.id, { before: { components: original.components, bands: original.bands }, after: { components: saved.components, bands: saved.bands } });
++      return configOf(saved);
++    },
++
++    /**
++     * Moves one class's unfinished scores in a term onto another active version, for a school that activated a structure after
++     * scoring began. Published or locked results are refused until a super admin unlocks them, and every score must fit the new structure.
++     */
++    async reprocess(actor: Actor, input: { classArmId: string; termId: string; versionId: string; reason: string }, c: Context) {
++      const [target, term, arm, docs] = await Promise.all([
++        repo.findById(input.versionId), sessions.findTerm(input.termId), structure.findArm(input.classArmId), scores.forArmTerm(input.classArmId, input.termId),
++      ]);
++      if (!term || !arm) throw new AppError('NOT_FOUND');
++      if (!target || target.status !== VERSION_STATUS.ACTIVE) throw fail('versionId', 'Choose an active version');
++      if (target.classIds.length > 0 && !target.classIds.includes(arm.classId)) throw fail('versionId', 'This version does not apply to this class');
++      if (docs.length === 0) throw new AppError('CONFLICT', { message: 'No scores have been entered for this class and term' });
++      if (docs.some((d: ScoreRecord) => d.locked || d.status === 'PUBLISHED')) throw new AppError('CONFLICT', { message: 'Published results are locked. A super admin must unlock them first.' });
++
++      const config = configOf(target);
++      const max = new Map(config.components.map((x) => [x.key, x.max]));
++      const details = docs.flatMap((d) => Object.entries(d.components).flatMap(([key, value]) => {
++        if (value === null) return [];
++        const limit = max.get(key);
++        if (limit === undefined) return [{ field: key, issue: `Scores exist for ${key}, which this version does not use` }];
++        return value > limit ? [{ field: key, issue: `A score of ${value} is above this version's maximum of ${limit}` }] : [];
++      }));
++      if (details.length > 0) throw new AppError('VALIDATION_ERROR', { message: 'Some scores do not fit this version', details: details.slice(0, 50) });
++
++      try {
++        await scores.saveMany(docs.map((d) => ({
++          studentId: d.studentId, classArmId: d.classArmId, subjectId: d.subjectId, termId: d.termId, components: d.components,
++          total: totalOf(d.components, config).total, configVersionId: target.id, expect: { rev: d.rev, status: d.status, locked: d.locked },
++        })), actor.id);
++      } catch (err) {
++        if (isDuplicateKeyError(err)) throw new AppError('CONFLICT', { message: 'Someone changed these scores while they were being moved. Try again.' });
++        throw err;
++      }
++      await log('ASSESSMENT_REPROCESSED', actor, c, target.id, { metadata: { classArmId: arm.id, termId: term.id, toVersion: target.number, scores: docs.length, reason: sanitizeText(input.reason) } });
++      return { moved: docs.length, version: target.number };
++    },
++  };
++}
++
++export type AssessmentService = ReturnType<typeof createAssessmentService>;
+diff --git a/src/modules/cbt/cbt.module.ts b/src/modules/cbt/cbt.module.ts
+index 219e3ab..35f8c62 100644
+--- a/src/modules/cbt/cbt.module.ts
++++ b/src/modules/cbt/cbt.module.ts
+@@ -10,7 +10,7 @@ import type { AuthModule } from '../auth/auth.module';
+ import type { KeyValueStore } from '../auth/keyValueStore';
+ import type { NotificationService } from '../notifications/notification.service';
+ import { scoreRepository } from '../results/score.repository';
+-import type { SettingsService } from '../settings/settings.service';
++import type { AssessmentService } from '../assessment/assessment.service';
+ import { linkRepository } from '../users/link.repository';
+ import { staffRepository } from '../users/staff.repository';
+ import { studentRepository } from '../users/student.repository';
+@@ -36,7 +36,7 @@ import { createRetakeService } from './retake.service';
+ 
+ export function createCbtModule(deps: {
+   audit: AuditService; auth: AuthModule; scope: ScopeService; notifier: NotificationService;
+-  settings: SettingsService; store: KeyValueStore; jobs: ExamJobs; images: ImageStore;
++  assessment: AssessmentService; store: KeyValueStore; jobs: ExamJobs; images: ImageStore;
+ }) {
+   const paper = createPaperCache({ store: deps.store, questions: questionRepository });
+   const pictures = createQuestionImageService({ images: deps.images, library: questionImageRepository, questions: questionRepository, exams: examRepository, paper, audit: deps.audit });
+@@ -52,7 +52,7 @@ export function createCbtModule(deps: {
+   const examService = createExamService({
+     exams: examRepository, questions: questionRepository, attempts: attemptRepository, enrolments: enrolmentRepository,
+     sessions: sessionRepository, structure: structureRepository, assignments: assignmentRepository, staff: staffRepository,
+-    settings: deps.settings, scores: scoreRepository, users: userRepository, notifier: deps.notifier, paper,
++    assessment: deps.assessment, scores: scoreRepository, users: userRepository, notifier: deps.notifier, paper,
+     finalizeOverdueFor: (examId) => attemptService.finalizeOverdueFor(examId), audit: deps.audit, pictures,
+     hasOpenRetakes: (examId) => retakeRepository.hasOpen(examId),
+   });
+diff --git a/src/modules/cbt/exam.service.ts b/src/modules/cbt/exam.service.ts
+index 8e7715d..3c703ef 100644
+--- a/src/modules/cbt/exam.service.ts
++++ b/src/modules/cbt/exam.service.ts
+@@ -11,7 +11,7 @@ import type { NotificationService } from '../notifications/notification.service'
+ import { planWrites, scoreKey, teacherCanEdit, type PlanEntry } from '../results/scores.plan';
+ import { writeScores } from '../results/scores.service';
+ import type { scoreRepository } from '../results/score.repository';
+-import type { AssessmentConfig } from '../settings/assessment';
++import type { AssessmentService } from '../assessment/assessment.service';
+ import type { staffRepository } from '../users/staff.repository';
+ import type { userRepository } from '../users/user.repository';
+ import type { attemptRepository } from './attempt.repository';
+@@ -42,7 +42,7 @@ export interface ExamServiceDeps {
+   structure: Pick<typeof structureRepository, 'subjectsByIds' | 'armsByIds' | 'classesByIds'>;
+   assignments: Pick<typeof assignmentRepository, 'holds'>;
+   staff: Pick<typeof staffRepository, 'nameMap'>;
+-  settings: { getAssessment(): Promise<AssessmentConfig> };
++  assessment: Pick<AssessmentService, 'forArmTerm'>;
+   scores: Pick<typeof scoreRepository, 'forGrid' | 'saveMany'>;
+   users: Pick<typeof userRepository, 'findIdsByRoles'>;
+   notifier: Pick<NotificationService, 'notify'>;
+@@ -64,7 +64,7 @@ const isStaff = (role: Role): boolean => role === ROLES.ADMIN || role === ROLES.
+ const when = (d: Date): string => d.toISOString().slice(0, 16).replace('T', ' ');
+ 
+ export function createExamService(deps: ExamServiceDeps) {
+-  const { exams, questions, attempts, enrolments, sessions, structure, assignments, staff, settings, scores, users, notifier, paper, audit } = deps;
++  const { exams, questions, attempts, enrolments, sessions, structure, assignments, staff, assessment, scores, users, notifier, paper, audit } = deps;
+ 
+   const log = (action: string, actor: Actor, ctx: Context, id: string, metadata: Record<string, unknown>) =>
+     recordSafely(audit, { action, actorId: actor.id, entityType: 'exam', entityId: id, ip: ctx.ip, requestId: ctx.requestId, metadata });
+@@ -129,9 +129,12 @@ export function createExamService(deps: ExamServiceDeps) {
+     }
+ 
+     if (input.settings.scoreComponent) {
+-      const config = await settings.getAssessment();
+-      if (!config.components.some((c) => c.key === input.settings.scoreComponent)) {
+-        throw fail('settings.scoreComponent', `Must be one of: ${config.components.map((c) => c.key).join(', ')}`);
++      // Every class may use a different structure, so the component must exist in each class's own.
++      for (const armId of armIds) {
++        const config = await assessment.forArmTerm(armId, term.id);
++        if (!config.components.some((c) => c.key === input.settings.scoreComponent)) {
++          throw fail('settings.scoreComponent', `${arms.get(armId)?.name ?? 'A class'} uses: ${config.components.map((c) => c.key).join(', ')}`);
++        }
+       }
+     }
+ 
+@@ -158,15 +161,14 @@ export function createExamService(deps: ExamServiceDeps) {
+   async function feedScores(exam: ExamRecord, actorId: string): Promise<{ fed: number; skipped: number }> {
+     const key = exam.settings.scoreComponent;
+     if (!key || exam.maxScore <= 0) return { fed: 0, skipped: 0 };
+-    const config = await settings.getAssessment();
+-    const component = config.components.find((c) => c.key === key);
+-    if (!component) return { fed: 0, skipped: 0 };
+-
+     const submitted = (await attempts.allForExam(exam.id)).filter((a) => a.graded && a.score !== null);
+     let fed = 0;
+     let skipped = 0;
+ 
+     for (const armId of exam.classArmIds) {
++      const config = await assessment.forArmTerm(armId, exam.termId);
++      const component = config.components.find((c) => c.key === key);
++      if (!component) continue;
+       const enrolled = new Set(await enrolments.studentIdsInArms([armId], exam.sessionId));
+       const docs = await scores.forGrid(armId, exam.subjectId, exam.termId);
+       const existing = new Map(docs.map((d) => [scoreKey(d.studentId, d.subjectId), d]));
+diff --git a/src/modules/results/annualResults.service.ts b/src/modules/results/annualResults.service.ts
+index eb3e5b8..ddfc741 100644
+--- a/src/modules/results/annualResults.service.ts
++++ b/src/modules/results/annualResults.service.ts
+@@ -2,7 +2,8 @@ import { AppError } from '../../common/errors/AppError';
+ import type { enrolmentRepository } from '../academics/enrolment.repository';
+ import type { sessionRepository } from '../academics/session.repository';
+ import type { structureRepository } from '../academics/structure.repository';
+-import { gradeFor, type AssessmentConfig } from '../settings/assessment';
++import type { AssessmentService } from '../assessment/assessment.service';
++import { gradeFor } from '../settings/assessment';
+ import type { studentRepository } from '../users/student.repository';
+ import { annualOf, rankByTotal, type AnnualScoreInput } from './results.engine';
+ import type { scoreRepository } from './score.repository';
+@@ -30,13 +31,13 @@ export interface AnnualArmResults {
+ 
+ export function createAnnualResultsService(deps: {
+   scores: Pick<typeof scoreRepository, 'publishedForStudentsInTerms'>;
+-  settings: { getAssessment(): Promise<AssessmentConfig> };
++  assessment: Pick<AssessmentService, 'configFor' | 'current'>;
+   sessions: Pick<typeof sessionRepository, 'findSession' | 'findTermsOfSession'>;
+   structure: Pick<typeof structureRepository, 'findArm' | 'subjectsByIds' | 'classesByIds'>;
+   enrolments: Pick<typeof enrolmentRepository, 'studentIdsInArms'>;
+   students: Pick<typeof studentRepository, 'profileMap'>;
+ }) {
+-  const { scores, settings, sessions, structure, enrolments, students } = deps;
++  const { scores, assessment, sessions, structure, enrolments, students } = deps;
+ 
+   return {
+     /**
+@@ -50,12 +51,16 @@ export function createAnnualResultsService(deps: {
+ 
+       const terms = (await sessions.findTermsOfSession(sessionId)).sort((a, b) => a.startDate.getTime() - b.startDate.getTime());
+       const studentIds = await enrolments.studentIdsInArms([armId], sessionId);
+-      const [config, docs, profiles, classes] = await Promise.all([
+-        settings.getAssessment(),
++      const [docs, profiles, classes] = await Promise.all([
+         scores.publishedForStudentsInTerms(studentIds, terms.map((t) => t.id)),
+         students.profileMap(studentIds),
+         structure.classesByIds([arm.classId]),
+       ]);
++      // The yearly grade uses the grade bands of the latest term that has published results, as that term's scores were graded.
++      const lastTerm = [...terms].reverse().find((t) => docs.some((d) => d.termId === t.id));
++      const config = lastTerm
++        ? await assessment.configFor({ classId: arm.classId, term: lastTerm, pinnedVersionId: docs.find((d) => d.termId === lastTerm.id)?.configVersionId ?? null, hasScores: true })
++        : await assessment.current();
+ 
+       const byStudent = new Map<string, AnnualScoreInput[]>();
+       for (const d of docs) byStudent.set(d.studentId, [...(byStudent.get(d.studentId) ?? []), { termId: d.termId, subjectId: d.subjectId, total: d.total }]);
+diff --git a/src/modules/results/reportCard.pdf.ts b/src/modules/results/reportCard.pdf.ts
+index afdc96d..4b41e93 100644
+--- a/src/modules/results/reportCard.pdf.ts
++++ b/src/modules/results/reportCard.pdf.ts
+@@ -1,92 +1,216 @@
+ import PDFDocument from 'pdfkit';
+-import type { AttendanceSummary } from './reportCard.repository';
++import type { Conduct } from './reportCard.repository';
+ 
++/** Everything printed on one card. The JSON card and the PDF are built from the same object, so they can never disagree. */
+ export interface ReportCardData {
+-  school: string; studentName: string; admissionNo: string; className: string; termName: string; sessionName: string;
+-  componentHeaders: string[];
+-  rows: { subject: string; components: (number | null)[]; total: number; grade: string; remark: string }[];
+-  grandTotal: number; average: number | null; position: number; classSize: number;
+-  attendance: AttendanceSummary | null; conduct: string | null; remark: string | null; classTeacher: string | null;
++  studentId: string; studentName: string; admissionNo: string; className: string; department: string | null; termName: string; sessionName: string;
++  title: string;
++  columns: { key: string; name: string; max: number }[];
++  totalMax: number;
++  rows: { subjectId: string; subject: string; components: (number | null)[]; caSubtotal: number | null; examScore: number | null; total: number | null; grade: string | null; remark: string | null }[];
++  subjectsOffered: number; marksObtained: number; marksObtainable: number; percentage: number | null;
++  /** Marks obtained over the subjects taken, two decimals, and the grade that average earns on the version's grade bands. */
++  average: number | null; overallGrade: string | null; overallRemark: string | null;
++  /** The assessment version the results were graded under. */
++  assessmentVersion: number | null;
++  classSize: number; position: number | null;
++  attendance: {
++    school: { opened: number | null; present: number | null; late: number | null; absent: number | null };
++    activities: { held: number | null; present: number | null; late: number | null; absent: number | null };
++  };
++  conduct: Conduct | null;
++  classTeacher: string | null;
++  classTeacherComment: { text: string | null; date: string | null };
++  principalComment: { text: string | null; name: string | null; date: string | null };
++  nextTermBegins: string | null;
++  /** Shown on the printout until the results are published. */
+   provisional: boolean;
+ }
+ 
+-const L = 40;
+-const W = 515;
+-const fmt = (n: number | null): string => (n === null ? '-' : String(n));
++/** What every card of one printout shares: the school's letterhead and the pictures that go on it. */
++export interface PdfBrand {
++  name: string; motto: string | null; address: string | null; phone: string | null; email: string | null;
++  logo: Buffer | null; signature: Buffer | null; stamp: Buffer | null;
++  /** The date the card was printed, as YYYY-MM-DD. */
++  issuedOn: string;
++}
++
++const L = 30;
++const W = 535;
++const PAGE_H = 842;
++const FOOTER_H = 146;
++const GRID = '#888888';
++
++const num = (n: number | null): string => (n === null ? '-' : String(n));
++const ordinal = (n: number): string => {
++  const rest = n % 100;
++  if (rest >= 11 && rest <= 13) return `${n}th`;
++  return `${n}${({ 1: 'st', 2: 'nd', 3: 'rd' } as Record<number, string>)[n % 10] ?? 'th'}`;
++};
++export const formatDate = (iso: string | null): string =>
++  iso ? new Date(`${iso.slice(0, 10)}T00:00:00Z`).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }) : '';
++
++type Doc = InstanceType<typeof PDFDocument>;
++
++function text(doc: Doc, value: string, x: number, y: number, o: { w: number; size?: number; bold?: boolean; italic?: boolean; align?: 'left' | 'center' | 'right'; color?: string }): void {
++  doc.fillColor(o.color ?? 'black').font(o.bold ? 'Helvetica-Bold' : o.italic ? 'Helvetica-Oblique' : 'Helvetica').fontSize(o.size ?? 9)
++    .text(value, x, y, { width: o.w, align: o.align ?? 'left', lineBreak: false });
++  doc.fillColor('black');
++}
++
++function picture(doc: Doc, image: Buffer | null, x: number, y: number, w: number, h: number): void {
++  if (!image) return;
++  try {
++    doc.image(image, x, y, { fit: [w, h], align: 'center', valign: 'center' });
++  } catch {
++    // A damaged picture must not stop the card from printing.
++  }
++}
++
++/** A grid of cells. Each row is drawn with its own height, so the caller decides how much room it takes. */
++function grid(doc: Doc, x: number, y: number, widths: number[], heights: number[]): void {
++  const total = widths.reduce((s, w) => s + w, 0);
++  const height = heights.reduce((s, h) => s + h, 0);
++  doc.strokeColor(GRID).lineWidth(0.5).rect(x, y, total, height).stroke();
++  let cy = y;
++  for (const h of heights.slice(0, -1)) { cy += h; doc.moveTo(x, cy).lineTo(x + total, cy).stroke(); }
++  let cx = x;
++  for (const w of widths.slice(0, -1)) { cx += w; doc.moveTo(cx, y).lineTo(cx, y + height).stroke(); }
++}
++
++function drawLetterhead(doc: Doc, brand: PdfBrand): void {
++  picture(doc, brand.logo, L, 30, 66, 66);
++  text(doc, brand.name, L + 72, 32, { w: W - 144, size: 18, bold: true, align: 'center' });
++  if (brand.motto) text(doc, brand.motto, L + 72, 55, { w: W - 144, size: 10, italic: true, align: 'center' });
++  const contact = [brand.address, brand.phone, brand.email].filter(Boolean).join('  |  ');
++  if (contact) text(doc, contact, L + 72, 71, { w: W - 144, size: 7.5, align: 'center', color: '#444444' });
++}
++
++function drawCard(doc: Doc, d: ReportCardData, brand: PdfBrand): void {
++  drawLetterhead(doc, brand);
++  text(doc, d.title, L, 100, { w: W, size: 12, bold: true, align: 'center' });
++  const third = W / 3;
++  text(doc, `Term: ${d.termName}`, L, 118, { w: third, size: 9.5 });
++  text(doc, `Session: ${d.sessionName}`, L + third, 118, { w: third, size: 9.5, align: 'center' });
++  text(doc, `Date: ${formatDate(brand.issuedOn)}`, L + 2 * third, 118, { w: third, size: 9.5, align: 'right' });
++  if (d.provisional) text(doc, 'PROVISIONAL: THESE RESULTS ARE NOT YET PUBLISHED', L, 131, { w: W, size: 7.5, bold: true, align: 'center', color: '#B00020' });
++
++  // Who the card is for
++  const half = W / 2;
++  const field = (label: string, value: string, x: number, y: number): void => {
++    text(doc, `${label}:`, x, y, { w: 70, size: 9, bold: true });
++    text(doc, value, x + 70, y, { w: half - 75, size: 9 });
++  };
++  field('Name', d.studentName, L, 144);
++  field('Admission No', d.admissionNo, L + half, 144);
++  field('Class', d.department ? `${d.className} (${d.department})` : d.className, L, 158);
++  field('Class Teacher', d.classTeacher ?? '', L + half, 158);
+ 
+-export function renderReportCard(data: ReportCardData): Promise<Buffer> {
++  // Regularity and punctuality
++  text(doc, 'REGULARITY AND PUNCTUALITY', L, 176, { w: W, size: 8.5, bold: true });
++  const aw = [255, 140, 140];
++  const ah = [15, 14, 14, 14];
++  const ay = 188;
++  grid(doc, L, ay, aw, ah);
++  const { school, activities } = d.attendance;
++  const attendanceRows: [string, string, string][] = [
++    ['', 'School', 'Sports/Club and other activities'],
++    ['Number of times school opened / activities held', num(school.opened), num(activities.held)],
++    ['Number of times present', num(school.present), num(activities.present)],
++    ['Number of times late / absent', `${num(school.late)} / ${num(school.absent)}`, `${num(activities.late)} / ${num(activities.absent)}`],
++  ];
++  attendanceRows.forEach((row, i) => {
++    const rowY = ay + ah.slice(0, i).reduce((s, h) => s + h, 0) + 3.5;
++    text(doc, row[0], L + 4, rowY, { w: (aw[0] ?? 0) - 8, size: 8 });
++    text(doc, row[1], L + (aw[0] ?? 0), rowY, { w: aw[1] ?? 0, size: 8, align: 'center', bold: i === 0 });
++    text(doc, row[2], L + (aw[0] ?? 0) + (aw[1] ?? 0), rowY, { w: aw[2] ?? 0, size: 8, align: 'center', bold: i === 0 });
++  });
++
++  // Academic performance: the whole subject list shares the room left above the footer
++  const tableTop = 256;
++  text(doc, 'ACADEMIC PERFORMANCE', L, tableTop, { w: W, size: 8.5, bold: true });
++  const headY = tableTop + 12;
++  const headH = 22;
++  const footerTop = PAGE_H - 30 - FOOTER_H;
++  const rowH = Math.max(9, Math.min(17, Math.floor((footerTop - 8 - (headY + headH)) / Math.max(1, d.rows.length))));
++  const size = rowH >= 15 ? 9 : rowH >= 12 ? 8 : 7;
++
++  const n = d.columns.length;
++  const subjectW = 170;
++  const totalW = 48;
++  const compW = Math.min(48, Math.floor((W - subjectW - totalW - 110) / Math.max(1, n)));
++  const remarkW = W - subjectW - totalW - compW * n;
++  const widths = [subjectW, ...d.columns.map(() => compW), totalW, remarkW];
++  const lastW = widths.length - 1;
++  const at = (col: number): number => L + widths.slice(0, col).reduce((s, w) => s + w, 0);
++
++  grid(doc, L, headY, widths, [headH, ...d.rows.map(() => rowH)]);
++  doc.rect(L, headY, W, headH).fillColor('#EEEEEE').fill().fillColor('black');
++  grid(doc, L, headY, widths, [headH]);
++  text(doc, 'Subject', L + 4, headY + 7, { w: subjectW - 8, size: 9, bold: true });
++  d.columns.forEach((c, i) => {
++    text(doc, String(c.max), at(i + 1), headY + 3, { w: compW, size: 9, bold: true, align: 'center' });
++    text(doc, c.key, at(i + 1), headY + 14, { w: compW, size: 6, align: 'center', color: '#555555' });
++  });
++  text(doc, String(d.totalMax), at(n + 1), headY + 3, { w: totalW, size: 9, bold: true, align: 'center' });
++  text(doc, 'Total', at(n + 1), headY + 14, { w: totalW, size: 6, align: 'center', color: '#555555' });
++  text(doc, 'Remark', at(lastW) + 4, headY + 7, { w: remarkW - 8, size: 9, bold: true });
++
++  d.rows.forEach((row, r) => {
++    const cy = headY + headH + r * rowH + Math.max(1, (rowH - size) / 2 - 1);
++    text(doc, row.subject, L + 4, cy, { w: subjectW - 8, size });
++    row.components.forEach((v, i) => text(doc, num(v), at(i + 1), cy, { w: compW, size, align: 'center' }));
++    text(doc, num(row.total), at(n + 1), cy, { w: totalW, size, align: 'center', bold: true });
++    text(doc, row.grade ? `${row.grade} - ${row.remark ?? ''}` : '', at(lastW) + 4, cy, { w: remarkW - 8, size });
++  });
++
++  // Footer
++  const fw = W / 3;
++  const total = (label: string, value: string, col: number, y: number): void => {
++    text(doc, `${label}:`, L + col * fw, y, { w: 95, size: 9, bold: true });
++    text(doc, value, L + col * fw + 95, y, { w: fw - 100, size: 9 });
++  };
++  total('Marks Obtained', String(d.marksObtained), 0, footerTop);
++  total('Marks Obtainable', String(d.marksObtainable), 1, footerTop);
++  total('Percentage', d.percentage === null ? '-' : `${d.percentage.toFixed(2)}%${d.overallGrade ? ` (${d.overallGrade})` : ''}`, 2, footerTop);
++  total('No. on Roll', String(d.classSize), 0, footerTop + 15);
++  total('Position', d.position === null ? '-' : ordinal(d.position), 1, footerTop + 15);
++  total('Conduct', d.conduct ? d.conduct.replace(/_/g, ' ').toLowerCase() : '-', 2, footerTop + 15);
++
++  const boxH = 46;
++  const comment = (label: string, body: string | null, name: string | null, date: string | null, y: number, signature: Buffer | null, stamp: Buffer | null): void => {
++    doc.strokeColor(GRID).lineWidth(0.5).rect(L, y, W, boxH).stroke();
++    text(doc, label, L + 5, y + 4, { w: W - 10, size: 8, bold: true });
++    doc.fillColor('black').font('Helvetica').fontSize(8.5).text(body ?? '', L + 5, y + 15, { width: W - 10 - (stamp ? 46 : 0), height: 18, ellipsis: true });
++    picture(doc, signature, L + 52, y + boxH - 24, 70, 22);
++    text(doc, 'Signature:', L + 5, y + boxH - 12, { w: 50, size: 8 });
++    doc.moveTo(L + 52, y + boxH - 4).lineTo(L + 200, y + boxH - 4).strokeColor('black').lineWidth(0.4).stroke();
++    if (name) text(doc, name, L + 205, y + boxH - 12, { w: 170, size: 8, color: '#333333' });
++    text(doc, `Date: ${formatDate(date)}`, L + W - 150, y + boxH - 12, { w: 145, size: 8, align: 'right' });
++    picture(doc, stamp, L + W - 46, y + 3, 42, 42);
++  };
++  const boxY = footerTop + 34;
++  comment('Class Teacher\'s Comments:', d.classTeacherComment.text, d.classTeacher, d.classTeacherComment.date, boxY, null, null);
++  comment('Principal\'s Comments:', d.principalComment.text, d.principalComment.name, d.principalComment.date, boxY + boxH + 6, brand.signature, brand.stamp);
++
++  const when = d.nextTermBegins ? formatDate(d.nextTermBegins) : '______________________';
++  text(doc, `Please return this card to the school on ${when} when next term begins.`, L, boxY + 2 * boxH + 14, { w: W, size: 8.5, italic: true });
++}
++
++export function renderReportCards(cards: ReportCardData[], brand: PdfBrand): Promise<Buffer> {
+   return new Promise((resolve, reject) => {
+-    const doc = new PDFDocument({ size: 'A4', margin: L, info: { Title: `Report card: ${data.studentName}`, Author: data.school } });
++    const first = cards[0];
++    const title = cards.length === 1 && first ? `Report card: ${first.studentName}` : `Report cards: ${first?.className ?? ''}`;
++    const doc = new PDFDocument({ size: 'A4', margin: L, info: { Title: title, Author: brand.name } });
+     const chunks: Buffer[] = [];
+     doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+     doc.on('end', () => resolve(Buffer.concat(chunks)));
+     doc.on('error', reject);
+ 
+-    doc.font('Helvetica-Bold').fontSize(18).text(data.school, L, 40, { width: W, align: 'center' });
+-    doc.font('Helvetica').fontSize(12).text('TERMINAL REPORT CARD', L, 64, { width: W, align: 'center' });
+-    if (data.provisional) {
+-      doc.fillColor('#B00020').fontSize(10).text('PROVISIONAL: THESE RESULTS ARE NOT YET PUBLISHED', L, 82, { width: W, align: 'center' }).fillColor('black');
+-    }
+-
+-    const detail = (label: string, value: string, x: number, y: number): void => {
+-      doc.font('Helvetica-Bold').fontSize(10).text(`${label}: `, x, y, { continued: true }).font('Helvetica').text(value);
+-    };
+-    detail('Name', data.studentName, L, 106);
+-    detail('Admission No', data.admissionNo, 330, 106);
+-    detail('Class', data.className, L, 122);
+-    detail('Term', `${data.termName}, ${data.sessionName}`, 330, 122);
+-
+-    // Subject table
+-    const subjectW = 140, totalW = 40, gradeW = 40, remarkW = 85;
+-    const componentW = Math.max(30, Math.floor((W - subjectW - totalW - gradeW - remarkW) / Math.max(1, data.componentHeaders.length)));
+-    const cols = [
+-      { title: 'Subject', w: subjectW, align: 'left' as const },
+-      ...data.componentHeaders.map((title) => ({ title, w: componentW, align: 'center' as const })),
+-      { title: 'Total', w: totalW, align: 'center' as const },
+-      { title: 'Grade', w: gradeW, align: 'center' as const },
+-      { title: 'Remark', w: remarkW, align: 'left' as const },
+-    ];
+-
+-    const drawRow = (cells: string[], y: number, bold: boolean): void => {
+-      let x = L;
+-      cols.forEach((col, i) => {
+-        doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(9).text(cells[i] ?? '', x + 3, y + 4, { width: col.w - 6, align: col.align, lineBreak: false });
+-        x += col.w;
+-      });
+-      doc.moveTo(L, y + 18).lineTo(L + cols.reduce((s, c) => s + c.w, 0), y + 18).strokeColor('#BBBBBB').lineWidth(0.5).stroke();
+-    };
+-
+-    let y = 150;
+-    doc.rect(L, y, cols.reduce((s, c) => s + c.w, 0), 18).fill('#EEEEEE').fillColor('black');
+-    drawRow(cols.map((c) => c.title), y, true);
+-    y += 18;
+-    for (const row of data.rows) {
+-      if (y > 730) { doc.addPage(); y = 40; drawRow(cols.map((c) => c.title), y, true); y += 18; }
+-      drawRow([row.subject, ...row.components.map(fmt), String(row.total), row.grade, row.remark], y, false);
+-      y += 18;
+-    }
+-
+-    // Summary
+-    y += 14;
+-    if (y > 700) { doc.addPage(); y = 40; }
+-    detail('Total score', String(data.grandTotal), L, y);
+-    detail('Average', data.average === null ? '-' : `${data.average}`, 200, y);
+-    detail('Position', `${data.position} of ${data.classSize}`, 330, y);
+-    y += 20;
+-    if (data.attendance) {
+-      const a = data.attendance;
+-      detail('Attendance', `${a.present + a.late + a.excused} of ${a.days} days${a.rate === null ? '' : ` (${a.rate}%)`}; absent ${a.absent}`, L, y);
+-      y += 20;
+-    }
+-    detail('Conduct', data.conduct ? data.conduct.replace(/_/g, ' ').toLowerCase() : 'Not yet assessed', L, y);
+-    y += 20;
+-    doc.font('Helvetica-Bold').fontSize(10).text('Class teacher\'s remark:', L, y);
+-    doc.font('Helvetica').fontSize(10).text(data.remark ?? 'None', L, y + 14, { width: W });
+-    y = Math.max(doc.y + 24, y + 56);
+-    if (y > 760) { doc.addPage(); y = 60; }
+-    doc.moveTo(L, y).lineTo(L + 200, y).strokeColor('black').lineWidth(0.5).stroke();
+-    doc.font('Helvetica').fontSize(9).text(data.classTeacher ? `Class teacher: ${data.classTeacher}` : 'Class teacher', L, y + 4);
+-
++    cards.forEach((card, i) => {
++      if (i > 0) doc.addPage();
++      drawCard(doc, card, brand);
++    });
+     doc.end();
+   });
+-}
+\ No newline at end of file
++}
+diff --git a/src/modules/results/reportCard.repository.ts b/src/modules/results/reportCard.repository.ts
+index c2927ae..6ad8734 100644
+--- a/src/modules/results/reportCard.repository.ts
++++ b/src/modules/results/reportCard.repository.ts
+@@ -3,11 +3,19 @@ import mongoose, { type Model, type Types } from 'mongoose';
+ export const CONDUCT = ['EXCELLENT', 'VERY_GOOD', 'GOOD', 'FAIR', 'POOR'] as const;
+ export type Conduct = (typeof CONDUCT)[number];
+ 
++export const REPORT_LEVELS = ['PRIMARY', 'JSS', 'SSS'] as const;
++export type ReportLevel = (typeof REPORT_LEVELS)[number];
++
+ export interface AttendanceSummary { present: number; absent: number; late: number; excused: number; days: number; rate: number | null }
++/** Figures typed in by the class teacher. `total` is the times the school opened, or the times the activity was held. */
++export interface AttendanceFigures { total: number; present: number; late: number; absent: number }
+ 
+ interface ReportCardDocument {
+   studentId: Types.ObjectId; classArmId: Types.ObjectId; termId: Types.ObjectId;
+   conduct: Conduct | null; remark: string | null; attendance: AttendanceSummary | null;
++  /** Added with the new card layout. Older cards do not have them, so every read treats a missing value as null. */
++  schoolFigures?: AttendanceFigures | null; activities?: AttendanceFigures | null;
++  principalComment?: string | null; remarkAt?: Date | null; principalCommentAt?: Date | null;
+   updatedBy: Types.ObjectId | null; createdAt: Date; updatedAt: Date;
+ }
+ type Row = ReportCardDocument & { _id: Types.ObjectId };
+@@ -20,6 +28,11 @@ const schema = new mongoose.Schema<ReportCardDocument>(
+     conduct: { type: String, enum: CONDUCT, default: null },
+     remark: { type: String, default: null, maxlength: 300 },
+     attendance: { type: mongoose.Schema.Types.Mixed, default: null },
++    schoolFigures: { type: mongoose.Schema.Types.Mixed, default: null },
++    activities: { type: mongoose.Schema.Types.Mixed, default: null },
++    principalComment: { type: String, default: null, maxlength: 300 },
++    remarkAt: { type: Date, default: null },
++    principalCommentAt: { type: Date, default: null },
+     updatedBy: { type: mongoose.Schema.Types.ObjectId, default: null },
+   },
+   { timestamps: true, versionKey: false },
+@@ -30,9 +43,21 @@ schema.index({ classArmId: 1, termId: 1 });
+ const ReportCardModel: Model<ReportCardDocument> =
+   (mongoose.models.ReportCard as Model<ReportCardDocument> | undefined) ?? mongoose.model<ReportCardDocument>('ReportCard', schema);
+ 
+-export interface ReportCardRecord { studentId: string; conduct: Conduct | null; remark: string | null; attendance: AttendanceSummary | null }
++export interface ReportCardRecord {
++  id: string; studentId: string; classArmId: string; termId: string;
++  conduct: Conduct | null; remark: string | null; attendance: AttendanceSummary | null;
++  schoolFigures: AttendanceFigures | null; activities: AttendanceFigures | null;
++  principalComment: string | null; remarkAt: Date | null; principalCommentAt: Date | null;
++}
+ 
+-const toRecord = (r: Row): ReportCardRecord => ({ studentId: r.studentId.toString(), conduct: r.conduct ?? null, remark: r.remark ?? null, attendance: r.attendance ?? null });
++const toRecord = (r: Row): ReportCardRecord => ({
++  id: r._id.toString(), studentId: r.studentId.toString(), classArmId: r.classArmId.toString(), termId: r.termId.toString(),
++  conduct: r.conduct ?? null, remark: r.remark ?? null, attendance: r.attendance ?? null,
++  schoolFigures: r.schoolFigures ?? null, activities: r.activities ?? null,
++  principalComment: r.principalComment ?? null, remarkAt: r.remarkAt ?? null, principalCommentAt: r.principalCommentAt ?? null,
++});
++
++const OBJECT_ID = /^[a-f0-9]{24}$/;
+ 
+ async function forArmTerm(classArmId: string, termId: string): Promise<Map<string, ReportCardRecord>> {
+   const rows = await ReportCardModel.find({ classArmId, termId }).lean<Row[]>();
+@@ -44,6 +69,18 @@ async function forStudentTerm(studentId: string, termId: string): Promise<Report
+   return row ? toRecord(row) : null;
+ }
+ 
++async function findById(id: string): Promise<ReportCardRecord | null> {
++  if (!OBJECT_ID.test(id)) return null;
++  const row = await ReportCardModel.findById(id).lean<Row>();
++  return row ? toRecord(row) : null;
++}
++
++/** A student's cards, newest term first by creation. Used by the parent and student list. */
++async function forStudent(studentId: string): Promise<ReportCardRecord[]> {
++  const rows = await ReportCardModel.find({ studentId }).lean<Row[]>();
++  return rows.map(toRecord);
++}
++
+ async function upsertMany(
+   entries: { studentId: string; conduct?: Conduct | undefined; remark?: string | null | undefined }[],
+   classArmId: string, termId: string, updatedBy: string,
+@@ -53,7 +90,7 @@ async function upsertMany(
+     entries.map((e) => ({
+       updateOne: {
+         filter: { studentId: e.studentId, termId },
+-        update: { $set: { classArmId, updatedBy, ...(e.conduct !== undefined ? { conduct: e.conduct } : {}), ...(e.remark !== undefined ? { remark: e.remark } : {}) } },
++        update: { $set: { classArmId, updatedBy, ...(e.conduct !== undefined ? { conduct: e.conduct } : {}), ...(e.remark !== undefined ? { remark: e.remark, remarkAt: e.remark ? new Date() : null } : {}) } },
+         upsert: true,
+       },
+     })),
+@@ -61,6 +98,19 @@ async function upsertMany(
+   );
+ }
+ 
++/** Makes sure every student of the class has a card document, so each one has an id. Safe to repeat. */
++async function ensureForArm(classArmId: string, termId: string, studentIds: string[], updatedBy: string): Promise<Map<string, ReportCardRecord>> {
++  if (studentIds.length > 0) {
++    await ReportCardModel.bulkWrite(
++      studentIds.map((studentId) => ({
++        updateOne: { filter: { studentId, termId }, update: { $setOnInsert: { classArmId, updatedBy } }, upsert: true },
++      })),
++      { ordered: false },
++    );
++  }
++  return forArmTerm(classArmId, termId);
++}
++
+ async function snapshotAttendance(classArmId: string, termId: string, summaries: Map<string, AttendanceSummary>): Promise<void> {
+   if (summaries.size === 0) return;
+   await ReportCardModel.bulkWrite(
+@@ -71,4 +121,81 @@ async function snapshotAttendance(classArmId: string, termId: string, summaries:
+   );
+ }
+ 
+-export const reportCardRepository = { forArmTerm, forStudentTerm, upsertMany, snapshotAttendance };
+\ No newline at end of file
++/** Only the fields that are present change. null clears a figure. */
++async function setAttendanceFigures(id: string, patch: { schoolFigures?: AttendanceFigures | null | undefined; activities?: AttendanceFigures | null | undefined }, updatedBy: string): Promise<void> {
++  const set: Record<string, unknown> = { updatedBy };
++  if (patch.schoolFigures !== undefined) set.schoolFigures = patch.schoolFigures;
++  if (patch.activities !== undefined) set.activities = patch.activities;
++  await ReportCardModel.updateOne({ _id: id }, { $set: set });
++}
++
++async function setComments(id: string, patch: { remark?: string | null | undefined; principalComment?: string | null | undefined }, updatedBy: string): Promise<void> {
++  const set: Record<string, unknown> = { updatedBy };
++  const now = new Date();
++  if (patch.remark !== undefined) { set.remark = patch.remark; set.remarkAt = patch.remark ? now : null; }
++  if (patch.principalComment !== undefined) { set.principalComment = patch.principalComment; set.principalCommentAt = patch.principalComment ? now : null; }
++  await ReportCardModel.updateOne({ _id: id }, { $set: set });
++}
++
++// ---- the layout of a card for each stage of the school
++
++interface TemplateDocument {
++  level: ReportLevel; title: string; classIds: Types.ObjectId[]; subjectIds: Types.ObjectId[];
++  nextTermBegins: Date | null; updatedBy: Types.ObjectId | null; updatedAt: Date;
++}
++type TemplateRow = TemplateDocument & { _id: Types.ObjectId };
++
++const templateSchema = new mongoose.Schema<TemplateDocument>(
++  {
++    level: { type: String, enum: REPORT_LEVELS, required: true },
++    title: { type: String, required: true, trim: true, maxlength: 100 },
++    classIds: { type: [mongoose.Schema.Types.ObjectId], default: [] },
++    subjectIds: { type: [mongoose.Schema.Types.ObjectId], default: [] },
++    nextTermBegins: { type: Date, default: null },
++    updatedBy: { type: mongoose.Schema.Types.ObjectId, default: null },
++  },
++  { timestamps: { createdAt: false, updatedAt: true }, versionKey: false },
++);
++templateSchema.index({ level: 1 }, { unique: true });
++templateSchema.index({ classIds: 1 });
++
++const TemplateModel: Model<TemplateDocument> =
++  (mongoose.models.ReportCardTemplate as Model<TemplateDocument> | undefined) ?? mongoose.model<TemplateDocument>('ReportCardTemplate', templateSchema);
++
++export interface TemplateRecord { level: ReportLevel; title: string; classIds: string[]; subjectIds: string[]; nextTermBegins: string | null }
++const toTemplate = (r: TemplateRow): TemplateRecord => ({
++  level: r.level, title: r.title, classIds: r.classIds.map(String), subjectIds: r.subjectIds.map(String),
++  nextTermBegins: r.nextTermBegins ? r.nextTermBegins.toISOString().slice(0, 10) : null,
++});
++
++async function findTemplate(level: ReportLevel): Promise<TemplateRecord | null> {
++  const row = await TemplateModel.findOne({ level }).lean<TemplateRow>();
++  return row ? toTemplate(row) : null;
++}
++
++/** The template that lists this class, if the school has assigned it to one. */
++async function templateOfClass(classId: string): Promise<TemplateRecord | null> {
++  if (!OBJECT_ID.test(classId)) return null;
++  const row = await TemplateModel.findOne({ classIds: classId }).lean<TemplateRow>();
++  return row ? toTemplate(row) : null;
++}
++
++/** Class ids from the list that another level's template already holds. */
++async function classesTakenElsewhere(level: ReportLevel, classIds: string[]): Promise<string[]> {
++  if (classIds.length === 0) return [];
++  const rows = await TemplateModel.find({ level: { $ne: level }, classIds: { $in: classIds } }).lean<TemplateRow[]>();
++  const taken = new Set(rows.flatMap((r) => r.classIds.map(String)));
++  return classIds.filter((id) => taken.has(id));
++}
++
++async function saveTemplate(data: { level: ReportLevel; title: string; classIds: string[]; subjectIds: string[]; nextTermBegins: string | null }, updatedBy: string): Promise<TemplateRecord> {
++  const set = { title: data.title, classIds: data.classIds, subjectIds: data.subjectIds, nextTermBegins: data.nextTermBegins ? new Date(`${data.nextTermBegins}T00:00:00.000Z`) : null, updatedBy };
++  const row = await TemplateModel.findOneAndUpdate({ level: data.level }, { $set: set }, { new: true, upsert: true }).lean<TemplateRow>();
++  if (!row) throw new Error('Report card template was not saved');
++  return toTemplate(row);
++}
++
++export const reportCardRepository = {
++  forArmTerm, forStudentTerm, findById, forStudent, upsertMany, ensureForArm, snapshotAttendance, setAttendanceFigures, setComments,
++  findTemplate, templateOfClass, classesTakenElsewhere, saveTemplate,
++};
+diff --git a/src/modules/results/reportCards.service.ts b/src/modules/results/reportCards.service.ts
+index bfce672..c5d61fc 100644
+--- a/src/modules/results/reportCards.service.ts
++++ b/src/modules/results/reportCards.service.ts
+@@ -1,22 +1,75 @@
+ import { AppError } from '../../common/errors/AppError';
++import type { ScopeService } from '../../common/scope/scope.service';
++import { schoolToday } from '../../common/utils/dates';
++import { fetchPdfImage } from '../../common/utils/image';
+ import { sanitizeText } from '../../common/utils/text';
++import { ROLES, type Role } from '../../config/constants';
++import type { sessionRepository } from '../academics/session.repository';
++import type { ArmRecord, structureRepository } from '../academics/structure.repository';
+ import type { attendanceRepository } from '../attendance/attendance.repository';
+ import { recordSafely, type AuditPort } from '../audit/audit.port';
+-import type { Conduct, reportCardRepository } from './reportCard.repository';
+-import { attendanceSummaryOf, termDates, type ResultsContext } from './results.context';
+-import type { scoreRepository } from './score.repository';
++import type { AssessmentService } from '../assessment/assessment.service';
++import { gradeFor } from '../settings/assessment';
++import type { SettingsService } from '../settings/settings.service';
++import type { staffRepository } from '../users/staff.repository';
++import { renderReportCards, type ReportCardData } from './reportCard.pdf';
++import type { AttendanceFigures, Conduct, ReportLevel, reportCardRepository, ReportCardRecord } from './reportCard.repository';
++import { splitOf } from './results.engine';
++import { attendanceSummaryOf, termDates, type ArmTermResults, type Line, type ResultsContext, type StudentResult } from './results.context';
++import { SCORE_STATUS, type ScoreStatus, type scoreRepository } from './score.repository';
++import type { ReportGate } from './studentResults.service';
+ 
+-interface Actor { id: string }
++interface Actor { id: string; role: Role }
+ interface Context { ip: string; requestId: string }
+ 
++/** Where a card stands: DRAFT until every subject is submitted, APPROVED once moderated, PUBLISHED when parents can see it. */
++export type CardStatus = 'DRAFT' | 'SUBMITTED' | 'APPROVED' | 'PUBLISHED';
++export interface ReportCardView extends ReportCardData { id: string | null; classArmId: string; termId: string; status: CardStatus; locked: boolean }
++
++export interface TemplateInput { title: string; classIds: string[]; subjectIds: string[]; nextTermBegins: string | null }
++export interface AttendanceInput {
++  school?: { opened: number; present: number; late?: number | undefined; absent: number } | null | undefined;
++  activities?: { held: number; present: number; late?: number | undefined; absent: number } | null | undefined;
++}
++export interface CommentsInput { classTeacherComment?: string | null | undefined; principalComment?: string | null | undefined }
++
++const DEFAULT_TITLE = 'Continuous Assessment Report';
++const LEVEL_TITLES: Record<ReportLevel, string> = {
++  PRIMARY: 'Continuous Assessment Report (Primary)', JSS: 'Continuous Assessment Report (JSS)', SSS: 'Continuous Assessment Report (SSS)',
++};
++const STAGES: ScoreStatus[] = [SCORE_STATUS.DRAFT, SCORE_STATUS.SUBMITTED, SCORE_STATUS.MODERATED, SCORE_STATUS.PUBLISHED];
++const STATUS_NAMES: CardStatus[] = ['DRAFT', 'SUBMITTED', 'APPROVED', 'PUBLISHED'];
++
++const isoDate = (d: Date | null): string | null => (d ? d.toISOString().slice(0, 10) : null);
++const percentOf = (obtained: number, obtainable: number): number | null => (obtainable === 0 ? null : Math.round((obtained / obtainable) * 10_000) / 100);
++
++/** A card is only as far along as its least advanced subject, and a card with missing subjects is still a draft. */
++function statusOf(lines: Iterable<Line>, subjectCount: number): CardStatus {
++  const all = [...lines];
++  if (all.length === 0 || all.length < subjectCount) return 'DRAFT';
++  return STATUS_NAMES[Math.min(...all.map((l) => STAGES.indexOf(l.status)))] ?? 'DRAFT';
++}
++
++const figures = (f: { present: number; late?: number | undefined; absent: number }, total: number): AttendanceFigures => ({ total, present: f.present, late: f.late ?? 0, absent: f.absent });
++
+ export function createReportCardsService(deps: {
+   ctx: ResultsContext;
+   reportCards: typeof reportCardRepository;
+   scores: Pick<typeof scoreRepository, 'lockedExists'>;
+   attendance: Pick<typeof attendanceRepository, 'summaryForMany'>;
++  sessions: Pick<typeof sessionRepository, 'findSession'>;
++  staff: Pick<typeof staffRepository, 'nameMap'>;
++  structure: Pick<typeof structureRepository, 'findArm' | 'classesByIds' | 'subjectsByIds'>;
++  settings: Pick<SettingsService, 'getBranding'>;
++  assessment: Pick<AssessmentService, 'current'>;
++  scope: Pick<ScopeService, 'assertCanAccessStudent'>;
++  gate: ReportGate;
+   audit: AuditPort;
+ }) {
+-  const { ctx, reportCards, scores, attendance, audit } = deps;
++  const { ctx, reportCards, scores, attendance, sessions, staff, structure, settings, assessment, scope, gate, audit } = deps;
++
++  const log = (action: string, actor: Actor, c: Context, entityId: string, metadata: Record<string, unknown>) =>
++    recordSafely(audit, { action, actorId: actor.id, entityType: 'reportCard', entityId, ip: c.ip, requestId: c.requestId, metadata });
+ 
+   /** Only the class teacher of this arm gets in. Everyone else sees "not found". */
+   async function classTeacherContext(actor: Actor, armId: string, termId: string) {
+@@ -25,7 +78,140 @@ export function createReportCardsService(deps: {
+     return base;
+   }
+ 
++  /** A teacher reaches only the class they lead. Admins reach every class. */
++  function assertLeadsOrAdmin(actor: Actor, arm: ArmRecord): void {
++    if (actor.role === ROLES.TEACHER && arm.classTeacherId !== actor.id) throw new AppError('NOT_FOUND');
++  }
++
++  async function recordOf(id: string): Promise<ReportCardRecord> {
++    const record = await reportCards.findById(id);
++    if (!record) throw new AppError('NOT_FOUND');
++    return record;
++  }
++
++  /** The class teacher's work on one card: their own class only, and never once the results are locked. */
++  async function openForWork(actor: Actor, id: string, asClassTeacher: boolean): Promise<ReportCardRecord> {
++    const record = await recordOf(id);
++    const arm = await structure.findArm(record.classArmId);
++    if (!arm || (asClassTeacher && arm.classTeacherId !== actor.id)) throw new AppError('NOT_FOUND');
++    if (await scores.lockedExists(record.classArmId, record.termId)) throw new AppError('RESULT_LOCKED');
++    return record;
++  }
++
++  /** Builds the cards of some students of one class and term from one set of results, so a whole class costs one pass. */
++  async function assemble(results: ArmTermResults, studentIds: string[]): Promise<ReportCardView[]> {
++    const { term, arm, config } = results;
++    const [template, cards, session, teacherNames, school] = await Promise.all([
++      reportCards.templateOfClass(arm.classId), reportCards.forArmTerm(arm.id, term.id), sessions.findSession(term.sessionId),
++      arm.classTeacherId ? staff.nameMap([arm.classTeacherId]) : Promise.resolve(new Map<string, string>()),
++      settings.getBranding(),
++    ]);
++    const { from, to } = termDates(term);
++    const live = await attendance.summaryForMany(studentIds.filter((id) => !(results.published && cards.get(id)?.attendance)), from, to);
++
++    // The template's list decides which subjects print and in what order. Without one, the class's own subjects print.
++    const known = new Map(results.subjects.map((s) => [s.id, s.name]));
++    const order = template && template.subjectIds.length > 0 ? template.subjectIds : results.subjects.map((s) => s.id);
++    const unlisted = order.filter((id) => !known.has(id));
++    const extra: Map<string, { name: string }> = unlisted.length > 0 ? await structure.subjectsByIds(unlisted) : new Map();
++    const subjects = order.flatMap((id) => { const name = known.get(id) ?? extra.get(id)?.name; return name ? [{ id, name }] : []; });
++
++    const columns = config.components;
++    const totalMax = columns.reduce((sum, c) => sum + c.max, 0);
++    const wanted = new Set(studentIds);
++    const teacher = arm.classTeacherId ? (teacherNames.get(arm.classTeacherId) ?? null) : null;
++
++    return results.students.filter((s: StudentResult) => wanted.has(s.studentId)).map((me) => {
++      const card = cards.get(me.studentId);
++      const summary = results.published && card?.attendance ? card.attendance : attendanceSummaryOf(live.get(me.studentId));
++      const schoolAttendance = card?.schoolFigures
++        ? { opened: card.schoolFigures.total, present: card.schoolFigures.present, late: card.schoolFigures.late, absent: card.schoolFigures.absent }
++        : summary.days === 0
++          ? { opened: null, present: null, late: null, absent: null }
++          : { opened: summary.days, present: summary.present + summary.late + summary.excused, late: summary.late, absent: summary.absent };
++      const act = card?.activities;
++      const obtainable = me.lines.size * totalMax;
++      const average = me.lines.size === 0 ? null : Math.round((me.grandTotal / me.lines.size) * 100) / 100;
++      const overall = average === null ? null : gradeFor(average, config.bands);
++
++      return {
++        id: card?.id ?? null, classArmId: arm.id, termId: term.id, studentId: me.studentId, studentName: me.name, admissionNo: me.admissionNo,
++        className: results.classArmName, department: arm.department, termName: term.name, sessionName: session?.name ?? '',
++        title: template?.title ?? DEFAULT_TITLE, columns, totalMax,
++        rows: subjects.map((sub) => {
++          const line = me.lines.get(sub.id);
++          const split = line ? splitOf(line.components, config) : null;
++          return {
++            subjectId: sub.id, subject: sub.name, components: columns.map((c) => line?.components[c.key] ?? null),
++            caSubtotal: split?.ca ?? null, examScore: split?.exam ?? null,
++            total: line?.total ?? null, grade: line?.grade ?? null, remark: line?.remark ?? null,
++          };
++        }),
++        subjectsOffered: me.lines.size, marksObtained: me.grandTotal, marksObtainable: obtainable, percentage: percentOf(me.grandTotal, obtainable),
++        average, overallGrade: overall?.grade || null, overallRemark: overall?.remark || null, assessmentVersion: config.version ?? null,
++        classSize: results.students.length, position: me.position,
++        attendance: {
++          school: schoolAttendance,
++          activities: act ? { held: act.total, present: act.present, late: act.late, absent: act.absent } : { held: null, present: null, late: null, absent: null },
++        },
++        conduct: card?.conduct ?? null, classTeacher: teacher,
++        classTeacherComment: { text: card?.remark ?? null, date: isoDate(card?.remarkAt ?? null) },
++        principalComment: { text: card?.principalComment ?? null, name: school.principalName, date: isoDate(card?.principalCommentAt ?? null) },
++        nextTermBegins: template?.nextTermBegins ?? null,
++        provisional: !results.published, status: statusOf(me.lines.values(), subjects.length), locked: results.locked,
++      };
++    });
++  }
++
++  /** The printout: the school's letterhead and pictures, then one A4 page for each card. */
++  async function render(cards: ReportCardData[]): Promise<Buffer> {
++    const school = await settings.getBranding();
++    const [logo, signature, stamp] = await Promise.all([fetchPdfImage(school.logoUrl), fetchPdfImage(school.principalSignatureUrl), fetchPdfImage(school.stampUrl)]);
++    return renderReportCards(cards, { name: school.name, motto: school.motto, address: school.address, phone: school.phone, email: school.email, logo, signature, stamp, issuedOn: schoolToday() });
++  }
++
++  /** Parents and students see published cards of their own children, and not while fees are owed if the school withholds them. */
++  async function authorizeView(actor: Actor, record: ReportCardRecord, results: ArmTermResults): Promise<void> {
++    if (actor.role === ROLES.SUPER_ADMIN || actor.role === ROLES.ADMIN) return;
++    if (actor.role === ROLES.TEACHER) {
++      assertLeadsOrAdmin(actor, results.arm);
++      return;
++    }
++    await scope.assertCanAccessStudent(actor, record.studentId);
++    if (!results.published) throw new AppError('NOT_FOUND');
++    if (await gate.isWithheld(record.studentId, record.termId)) {
++      throw new AppError('CONFLICT', { message: 'This report card is withheld until outstanding fees are cleared. Please contact the school.' });
++    }
++  }
++
++  async function cardFor(actor: Actor, id: string): Promise<ReportCardView> {
++    const record = await recordOf(id);
++    const results = await ctx.compute(record.classArmId, record.termId);
++    await authorizeView(actor, record, results);
++    const [card] = await assemble(results, [record.studentId]);
++    if (!card) throw new AppError('NOT_FOUND');
++    return card;
++  }
++
++  async function getTemplate(level: ReportLevel) {
++    const [stored, config] = await Promise.all([reportCards.findTemplate(level), assessment.current()]);
++    const t = stored ?? { level, title: LEVEL_TITLES[level], classIds: [], subjectIds: [], nextTermBegins: null };
++    const [classes, subjects] = await Promise.all([structure.classesByIds(t.classIds), structure.subjectsByIds(t.subjectIds)]);
++    return {
++      ...t, configured: stored !== null,
++      classes: t.classIds.flatMap((id) => { const found = classes.get(id); return found ? [{ id, name: found.name }] : []; }),
++      subjects: t.subjectIds.flatMap((id) => { const found = subjects.get(id); return found ? [{ id, name: found.name }] : []; }),
++      // The score columns and the grading scale are one school-wide setting, because every stored score is keyed by them.
++      scoreColumns: config.components, gradingScale: config.bands,
++    };
++  }
++
++  const fileName = (text: string): string => text.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '');
++
+   return {
++    assemble,
++    render,
++
+     /** Attendance (live until published, then frozen), conduct, remarks, plus each student's current total and position. */
+     async compile(actor: Actor, armId: string, termId: string) {
+       const base = await classTeacherContext(actor, armId, termId);
+@@ -72,7 +258,115 @@ export function createReportCardsService(deps: {
+       });
+       return { saved: entries.length };
+     },
++
++    // ---- the layout of the card for each stage of the school
++
++    getTemplate,
++
++    async saveTemplate(actor: Actor, level: ReportLevel, input: TemplateInput, c: Context) {
++      const classIds = [...new Set(input.classIds)];
++      const subjectIds = [...new Set(input.subjectIds)];
++      const [classes, subjects, taken] = await Promise.all([
++        structure.classesByIds(classIds), structure.subjectsByIds(subjectIds), reportCards.classesTakenElsewhere(level, classIds),
++      ]);
++      const details = [
++        ...classIds.filter((id) => !classes.has(id)).map((id) => ({ field: 'classIds', issue: `Class ${id} does not exist` })),
++        ...subjectIds.filter((id) => !subjects.has(id)).map((id) => ({ field: 'subjectIds', issue: `Subject ${id} does not exist` })),
++      ];
++      if (details.length > 0) throw new AppError('VALIDATION_ERROR', { details: details.slice(0, 50) });
++      if (taken.length > 0) {
++        throw new AppError('CONFLICT', { message: 'A class can use only one report card layout', details: taken.map((id) => ({ field: 'classIds', issue: `${classes.get(id)?.name ?? id} already uses another level's layout` })) });
++      }
++
++      const before = await reportCards.findTemplate(level);
++      await reportCards.saveTemplate({ level, title: sanitizeText(input.title), classIds, subjectIds, nextTermBegins: input.nextTermBegins }, actor.id);
++      await recordSafely(audit, {
++        action: 'REPORT_TEMPLATE_SAVED', actorId: actor.id, entityType: 'reportCardTemplate', entityId: level, ip: c.ip, requestId: c.requestId,
++        before: before ? { ...before } : null, after: { level, title: input.title, classIds, subjectIds, nextTermBegins: input.nextTermBegins },
++      });
++      return getTemplate(level);
++    },
++
++    // ---- cards
++
++    /** Creates the card of every student in the class, so each has an id to work on. Safe to repeat: it never overwrites anything. */
++    async generate(actor: Actor, armId: string, termId: string, sessionId: string | undefined, c: Context) {
++      const base = await ctx.armTerm(armId, termId);
++      assertLeadsOrAdmin(actor, base.arm);
++      if (sessionId !== undefined && sessionId !== base.term.sessionId) {
++        throw new AppError('VALIDATION_ERROR', { details: [{ field: 'sessionId', issue: 'This term does not belong to that session' }] });
++      }
++      const records = await reportCards.ensureForArm(armId, termId, base.studentIds, actor.id);
++      const results = await ctx.compute(armId, termId);
++      const cards = results.students.flatMap((s) => {
++        const record = records.get(s.studentId);
++        if (!record) return [];
++        const obtainable = s.lines.size * results.config.components.reduce((sum, col) => sum + col.max, 0);
++        return [{
++          id: record.id, studentId: s.studentId, name: s.name, admissionNo: s.admissionNo,
++          status: statusOf(s.lines.values(), results.subjects.length), position: s.position,
++          marksObtained: s.grandTotal, marksObtainable: obtainable, percentage: percentOf(s.grandTotal, obtainable),
++        }];
++      });
++      await log('REPORT_CARDS_GENERATED', actor, c, armId, { termId, cards: cards.length });
++      return {
++        classArm: { id: armId, name: results.classArmName }, term: { id: termId, name: results.term.name },
++        published: results.published, locked: results.locked, classSize: results.students.length, cards,
++      };
++    },
++
++    /** The class teacher types in the figures the attendance module does not hold (activities) or corrects the school ones. null clears a figure. */
++    async setAttendance(actor: Actor, id: string, input: AttendanceInput, c: Context) {
++      const record = await openForWork(actor, id, true);
++      await reportCards.setAttendanceFigures(id, {
++        schoolFigures: input.school === undefined ? undefined : input.school === null ? null : figures(input.school, input.school.opened),
++        activities: input.activities === undefined ? undefined : input.activities === null ? null : figures(input.activities, input.activities.held),
++      }, actor.id);
++      await log('REPORT_CARD_ATTENDANCE_SET', actor, c, id, { termId: record.termId, school: input.school, activities: input.activities });
++      return cardFor(actor, id);
++    },
++
++    /** The class teacher writes their own comment, an admin writes the principal's. Neither can write the other's. */
++    async setComments(actor: Actor, id: string, input: CommentsInput, c: Context) {
++      const isTeacher = actor.role === ROLES.TEACHER;
++      if (isTeacher ? input.principalComment !== undefined : input.classTeacherComment !== undefined) throw new AppError('FORBIDDEN');
++      const record = await openForWork(actor, id, isTeacher);
++      const clean = (v: string | null | undefined): string | null | undefined => (v === undefined || v === null ? v : sanitizeText(v) || null);
++      await reportCards.setComments(id, { remark: clean(input.classTeacherComment), principalComment: clean(input.principalComment) }, actor.id);
++      await log('REPORT_CARD_COMMENT_SET', actor, c, id, { termId: record.termId, by: isTeacher ? 'CLASS_TEACHER' : 'PRINCIPAL' });
++      return cardFor(actor, id);
++    },
++
++    view: cardFor,
++
++    async pdf(actor: Actor, id: string): Promise<{ filename: string; buffer: Buffer }> {
++      const card = await cardFor(actor, id);
++      return { filename: `report-card-${fileName(card.admissionNo)}.pdf`, buffer: await render([card]) };
++    },
++
++    /** Staff only: every card of a class in one PDF, best position first. A teacher gets their own class. */
++    async classPdf(actor: Actor, armId: string, termId: string): Promise<{ filename: string; buffer: Buffer }> {
++      const results = await ctx.compute(armId, termId);
++      assertLeadsOrAdmin(actor, results.arm);
++      const cards = await assemble(results, results.students.map((s) => s.studentId));
++      if (cards.length === 0) throw new AppError('NOT_FOUND');
++      return { filename: `report-cards-${fileName(results.classArmName)}.pdf`, buffer: await render(cards) };
++    },
++
++    /** A student's cards, oldest term first. Parents and students get published cards only. */
++    async forStudent(actor: Actor, studentId: string): Promise<ReportCardView[]> {
++      await scope.assertCanAccessStudent(actor, studentId);
++      const guarded = actor.role === ROLES.PARENT || actor.role === ROLES.STUDENT;
++      const found: { start: number; card: ReportCardView }[] = [];
++      for (const record of await reportCards.forStudent(studentId)) {
++        const results = await ctx.compute(record.classArmId, record.termId);
++        if (guarded && (!results.published || (await gate.isWithheld(studentId, record.termId)))) continue;
++        const [card] = await assemble(results, [studentId]);
++        if (card) found.push({ start: results.term.startDate.getTime(), card });
++      }
++      return found.sort((a, b) => a.start - b.start).map((f) => f.card);
++    },
+   };
+ }
+ 
+-export type ReportCardsService = ReturnType<typeof createReportCardsService>;
+\ No newline at end of file
++export type ReportCardsService = ReturnType<typeof createReportCardsService>;
+diff --git a/src/modules/results/results.context.ts b/src/modules/results/results.context.ts
+index 805b894..5b2b0cd 100644
+--- a/src/modules/results/results.context.ts
++++ b/src/modules/results/results.context.ts
+@@ -3,6 +3,7 @@ import type { assignmentRepository } from '../academics/assignment.repository';
+ import type { enrolmentRepository } from '../academics/enrolment.repository';
+ import type { sessionRepository, TermRecord } from '../academics/session.repository';
+ import type { ArmRecord, structureRepository } from '../academics/structure.repository';
++import type { AssessmentService } from '../assessment/assessment.service';
+ import { gradeFor, type AssessmentConfig } from '../settings/assessment';
+ import type { studentRepository } from '../users/student.repository';
+ import { averageOf, rankByTotal, round, totalOf, type Components } from './results.engine';
+@@ -30,7 +31,7 @@ const RANK: Record<ScoreStatus, number> = { DRAFT: 0, SUBMITTED: 1, MODERATED: 2
+ 
+ export interface ResultsContextDeps {
+   scores: Pick<typeof scoreRepository, 'forArmTerm'>;
+-  settings: { getAssessment(): Promise<AssessmentConfig> };
++  assessment: Pick<AssessmentService, 'configFor' | 'forArmTerm'>;
+   sessions: Pick<typeof sessionRepository, 'findTerm'>;
+   structure: Pick<typeof structureRepository, 'findArm' | 'subjectsByIds' | 'classesByIds'>;
+   assignments: Pick<typeof assignmentRepository, 'subjectIdsOfArm'>;
+@@ -55,9 +56,10 @@ export function createResultsContext(deps: ResultsContextDeps) {
+   async function armTerm(armId: string, termId: string) {
+     const [term, arm] = await Promise.all([deps.sessions.findTerm(termId), deps.structure.findArm(armId)]);
+     if (!term || !arm) throw new AppError('NOT_FOUND');
++    // An arm with its own subject list (a department) uses it, even before any teacher is assigned. Otherwise: the subjects it has teachers for.
+     const [studentIds, subjectIds] = await Promise.all([
+       deps.enrolments.studentIdsInArms([armId], term.sessionId),
+-      deps.assignments.subjectIdsOfArm(armId, term.sessionId),
++      arm.subjectIds.length > 0 ? Promise.resolve(arm.subjectIds) : deps.assignments.subjectIdsOfArm(armId, term.sessionId),
+     ]);
+     return { term, arm, studentIds, subjectIds };
+   }
+@@ -93,7 +95,9 @@ export function createResultsContext(deps: ResultsContextDeps) {
+   /** Totals, grades and positions for a whole class in a term. Published scores keep the grade stamped at publish time. */
+   async function compute(armId: string, termId: string): Promise<ArmTermResults> {
+     const base = await armTerm(armId, termId);
+-    const [config, docs] = await Promise.all([deps.settings.getAssessment(), deps.scores.forArmTerm(armId, termId)]);
++    const docs = await deps.scores.forArmTerm(armId, termId);
++    // A class that already has scores keeps the structure they were entered under, whatever the school has set up since.
++    const config = await deps.assessment.configFor({ classId: base.arm.classId, term: base.term, pinnedVersionId: docs.find((d) => d.configVersionId)?.configVersionId ?? null, hasScores: docs.length > 0 });
+ 
+     const subjectIds = [...new Set([...base.subjectIds, ...docs.map((d) => d.subjectId)])];
+     const studentIds = [...new Set([...base.studentIds, ...docs.map((d) => d.studentId)])];
+@@ -134,7 +138,10 @@ export function createResultsContext(deps: ResultsContextDeps) {
+     };
+   }
+ 
+-  return { armTerm, readiness, compute };
++  /** The assessment structure for one class in one term. */
++  const configFor = (armId: string, termId: string): Promise<AssessmentConfig> => deps.assessment.forArmTerm(armId, termId);
++
++  return { armTerm, readiness, compute, configFor };
+ }
+ 
+ export type ResultsContext = ReturnType<typeof createResultsContext>;
+\ No newline at end of file
+diff --git a/src/modules/results/results.engine.ts b/src/modules/results/results.engine.ts
+index af83e6e..f33c940 100644
+--- a/src/modules/results/results.engine.ts
++++ b/src/modules/results/results.engine.ts
+@@ -1,4 +1,4 @@
+-import type { AssessmentConfig } from '../settings/assessment';
++import { typeOf, type AssessmentConfig } from '../settings/assessment';
+ 
+ export type Components = Record<string, number | null>;
+ 
+@@ -15,6 +15,19 @@ export function totalOf(components: Components, config: AssessmentConfig): { tot
+   return { total: round1(total), complete };
+ }
+ 
++/** The continuous assessment subtotal and the exam score of one subject, taken from whichever components the structure has. */
++export function splitOf(components: Components, config: AssessmentConfig): { ca: number; exam: number } {
++  let ca = 0;
++  let exam = 0;
++  for (const c of config.components) {
++    const value = components[c.key];
++    if (typeof value !== 'number') continue;
++    if (typeOf(c) === 'EXAM') exam += value;
++    else ca += value;
++  }
++  return { ca: round1(ca), exam: round1(exam) };
++}
++
+ /** Competition ranking: equal totals share a position, and the next position skips (1, 2, 2, 4). */
+ export function rankByTotal(totals: Map<string, number>): Map<string, number> {
+   const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1]);
+diff --git a/src/modules/results/results.module.ts b/src/modules/results/results.module.ts
+index b8adb98..4b52b73 100644
+--- a/src/modules/results/results.module.ts
++++ b/src/modules/results/results.module.ts
+@@ -5,6 +5,7 @@ import { enrolmentRepository } from '../academics/enrolment.repository';
+ import { sessionRepository } from '../academics/session.repository';
+ import { structureRepository } from '../academics/structure.repository';
+ import { attendanceRepository } from '../attendance/attendance.repository';
++import type { AssessmentService } from '../assessment/assessment.service';
+ import type { AuditService } from '../audit/audit.service';
+ import type { AuthModule } from '../auth/auth.module';
+ import type { KeyValueStore } from '../auth/keyValueStore';
+@@ -28,35 +29,37 @@ import { createStudentResultsService, openReportGate, type ReportGate } from './
+ 
+ export function createResultsModule(deps: {
+   audit: AuditService; auth: AuthModule; scope: ScopeService; notifier: NotificationService;
+-  settings: SettingsService; store: KeyValueStore; reportGate?: ReportGate;
++  settings: SettingsService; assessment: AssessmentService; store: KeyValueStore; reportGate?: ReportGate;
+ }) {
+   const { audit, notifier, settings } = deps;
+ 
+   const ctx = createResultsContext({
+-    scores: scoreRepository, settings, sessions: sessionRepository, structure: structureRepository,
++    scores: scoreRepository, assessment: deps.assessment, sessions: sessionRepository, structure: structureRepository,
+     assignments: assignmentRepository, enrolments: enrolmentRepository, students: studentRepository,
+   });
+ 
+   const scoresService = createScoresService({
+-    ctx, scores: scoreRepository, settings, assignments: assignmentRepository, structure: structureRepository,
++    ctx, scores: scoreRepository, assignments: assignmentRepository, structure: structureRepository,
+     students: studentRepository, tasks: taskRepository, users: userRepository, notifier, audit,
+   });
+   const importService = createScoresImportService({
+-    store: deps.store, secret: env.REFRESH_TOKEN_SECRET, scoresService, scores: scoreRepository, settings, students: studentRepository,
++    store: deps.store, secret: env.REFRESH_TOKEN_SECRET, scoresService, scores: scoreRepository, configFor: ctx.configFor, students: studentRepository,
+   });
+   const resultsService = createResultsService({
+-    ctx, scores: scoreRepository, settings, reportCards: reportCardRepository, attendance: attendanceRepository,
++    ctx, scores: scoreRepository, reportCards: reportCardRepository, attendance: attendanceRepository,
+     enrolments: enrolmentRepository, links: linkRepository, notifier, audit,
+   });
+-  const reportCardsService = createReportCardsService({ ctx, reportCards: reportCardRepository, scores: scoreRepository, attendance: attendanceRepository, audit });
++  const gate = deps.reportGate ?? openReportGate;
++  const reportCardsService = createReportCardsService({
++    ctx, reportCards: reportCardRepository, scores: scoreRepository, attendance: attendanceRepository, sessions: sessionRepository,
++    staff: staffRepository, structure: structureRepository, settings, assessment: deps.assessment, scope: deps.scope, gate, audit,
++  });
+   const studentResults = createStudentResultsService({
+-    ctx, scores: scoreRepository, reportCards: reportCardRepository, sessions: sessionRepository, staff: staffRepository,
+-    attendance: attendanceRepository, scope: deps.scope, gate: deps.reportGate ?? openReportGate,
+-    
++    ctx, scores: scoreRepository, sessions: sessionRepository, cards: reportCardsService, scope: deps.scope, gate,
+   });
+ 
+   const annual = createAnnualResultsService({
+-    scores: scoreRepository, settings, sessions: sessionRepository, structure: structureRepository,
++    scores: scoreRepository, assessment: deps.assessment, sessions: sessionRepository, structure: structureRepository,
+     enrolments: enrolmentRepository, students: studentRepository,
+   });
+ 
+diff --git a/src/modules/results/results.routes.ts b/src/modules/results/results.routes.ts
+index 4cbbe5f..440ab01 100644
+--- a/src/modules/results/results.routes.ts
++++ b/src/modules/results/results.routes.ts
+@@ -1,15 +1,17 @@
+-import { Router, type RequestHandler } from 'express';
++import { Router, type RequestHandler, type Response } from 'express';
+ import multer from 'multer';
+ import { AppError } from '../../common/errors/AppError';
+ import { authorize } from '../../common/middleware/authorize';
+ import { validate, type Validated } from '../../common/middleware/validate';
+ import { sendSuccess } from '../../common/utils/apiResponse';
+ import { contextOf, requireUser } from '../../common/utils/request';
++import { ROLES } from '../../config/constants';
+ import type { AnnualResultsService } from './annualResults.service';
+ import type { ReportCardsService } from './reportCards.service';
+ import {
+-  annualSchemas, armTermSchemas, confirmImportSchemas, gridSchemas, importQuerySchemas, moderateSchemas, reportCardPdfSchemas,
+-  saveGridSchemas, saveReportCardsSchemas, studentResultsSchemas, submitSchemas, unlockSchemas,
++  annualSchemas, armTermSchemas, cardAttendanceSchemas, cardCommentsSchemas, cardIdSchemas, classCardsPdfSchemas, confirmImportSchemas,
++  generateCardsSchemas, getTemplateSchemas, gridSchemas, importQuerySchemas, moderateSchemas, reportCardPdfSchemas, saveGridSchemas,
++  saveReportCardsSchemas, saveTemplateSchemas, studentResultsSchemas, submitSchemas, unlockSchemas,
+ } from './results.schema';
+ import type { ResultsService } from './results.service';
+ import type { ScoresImportService } from './scores.import';
+@@ -26,6 +28,14 @@ export function createResultsRouter(deps: {
+   const { scoresService, importService, resultsService, reportCardsService, studentResults, annual, authenticate: auth } = deps;
+   const router = Router();
+ 
++  const sendPdf = (res: Response, pdf: { filename: string; buffer: Buffer }): void => {
++    res.status(200);
++    res.setHeader('Content-Type', 'application/pdf');
++    res.setHeader('Content-Disposition', `inline; filename="${pdf.filename}"`);
++    res.setHeader('Content-Length', String(pdf.buffer.length));
++    res.end(pdf.buffer);
++  };
++
+   // ---- scores (the subject teacher)
+   router.get('/scores/grid', auth, authorize('scores:enter'), validate(gridSchemas), async (req, res) => {
+     const { query } = req.validated as Validated<typeof gridSchemas>;
+@@ -52,6 +62,41 @@ export function createResultsRouter(deps: {
+     sendSuccess(res, await importService.confirm(requireUser(req), body.importToken, contextOf(req)));
+   });
+ 
++  // ---- report cards. The fixed paths come first: /report-cards/templates/JSS and /report-cards/<id>/pdf
++  // would otherwise be read as /report-cards/:classArmId/:termId below.
++  router.get('/report-cards/templates/:level', auth, authorize('report-templates:read'), validate(getTemplateSchemas), async (req, res) => {
++    const { params } = req.validated as Validated<typeof getTemplateSchemas>;
++    sendSuccess(res, await reportCardsService.getTemplate(params.level));
++  });
++  router.put('/report-cards/templates/:level', auth, authorize('report-templates:write'), validate(saveTemplateSchemas), async (req, res) => {
++    const { params, body } = req.validated as Validated<typeof saveTemplateSchemas>;
++    sendSuccess(res, await reportCardsService.saveTemplate(requireUser(req), params.level, body, contextOf(req)));
++  });
++  router.post('/report-cards/generate', auth, authorize('report-cards:generate'), validate(generateCardsSchemas), async (req, res) => {
++    const { body } = req.validated as Validated<typeof generateCardsSchemas>;
++    sendSuccess(res, await reportCardsService.generate(requireUser(req), body.classArmId, body.termId, body.sessionId, contextOf(req)));
++  });
++  router.get('/report-cards/class/:classArmId/pdf', auth, authorize('report-cards:generate'), validate(classCardsPdfSchemas), async (req, res) => {
++    const { params, query } = req.validated as Validated<typeof classCardsPdfSchemas>;
++    sendPdf(res, await reportCardsService.classPdf(requireUser(req), params.classArmId, query.termId));
++  });
++  router.get('/report-cards/:id/pdf', auth, authorize('report-cards:view'), validate(cardIdSchemas), async (req, res) => {
++    const { params } = req.validated as Validated<typeof cardIdSchemas>;
++    sendPdf(res, await reportCardsService.pdf(requireUser(req), params.id));
++  });
++  router.get('/report-cards/:id', auth, authorize('report-cards:view'), validate(cardIdSchemas), async (req, res) => {
++    const { params } = req.validated as Validated<typeof cardIdSchemas>;
++    sendSuccess(res, await reportCardsService.view(requireUser(req), params.id));
++  });
++  router.patch('/report-cards/:id/attendance', auth, authorize('report-cards:compile'), validate(cardAttendanceSchemas), async (req, res) => {
++    const { params, body } = req.validated as Validated<typeof cardAttendanceSchemas>;
++    sendSuccess(res, await reportCardsService.setAttendance(requireUser(req), params.id, body, contextOf(req)));
++  });
++  router.patch('/report-cards/:id/comments', auth, authorize('report-cards:comment'), validate(cardCommentsSchemas), async (req, res) => {
++    const { params, body } = req.validated as Validated<typeof cardCommentsSchemas>;
++    sendSuccess(res, await reportCardsService.setComments(requireUser(req), params.id, body, contextOf(req)));
++  });
++
+   // ---- report cards (the class teacher)
+   router.get('/report-cards/:classArmId/:termId', auth, authorize('report-cards:compile'), validate(armTermSchemas), async (req, res) => {
+     const { params } = req.validated as Validated<typeof armTermSchemas>;
+@@ -95,12 +140,14 @@ export function createResultsRouter(deps: {
+   });
+   router.get('/students/:id/report-card.pdf', auth, authorize('report-cards:read'), validate(reportCardPdfSchemas), async (req, res) => {
+     const { params, query } = req.validated as Validated<typeof reportCardPdfSchemas>;
+-    const { filename, buffer } = await studentResults.reportCardPdf(requireUser(req), params.id, query.termId);
+-    res.status(200);
+-    res.setHeader('Content-Type', 'application/pdf');
+-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+-    res.setHeader('Content-Length', String(buffer.length));
+-    res.end(buffer);
++    sendPdf(res, await studentResults.reportCardPdf(requireUser(req), params.id, query.termId));
++  });
++  // Parents and students see published cards of their own children. Teachers use /report-cards/{id} for the class they lead.
++  router.get('/students/:id/report-cards', auth, authorize('report-cards:view'), validate(cardIdSchemas), async (req, res) => {
++    const user = requireUser(req);
++    if (user.role === ROLES.TEACHER) throw new AppError('FORBIDDEN');
++    const { params } = req.validated as Validated<typeof cardIdSchemas>;
++    sendSuccess(res, await reportCardsService.forStudent(user, params.id));
+   });
+ 
+   return router;
+diff --git a/src/modules/results/results.schema.ts b/src/modules/results/results.schema.ts
+index e831e04..edeb23b 100644
+--- a/src/modules/results/results.schema.ts
++++ b/src/modules/results/results.schema.ts
+@@ -1,7 +1,7 @@
+ import { z } from 'zod';
+-import { PERMISSIONS } from '../../config/constants';
++import { PERMISSIONS, ROLES } from '../../config/constants';
+ import type { OpenApiRegistry } from '../../openapi/registry';
+-import { CONDUCT } from './reportCard.repository';
++import { CONDUCT, REPORT_LEVELS } from './reportCard.repository';
+ 
+ const objectId = z.string().regex(/^[a-f0-9]{24}$/);
+ const componentsInput = z.record(z.string(), z.number().min(0).max(100).nullable());
+@@ -40,17 +40,74 @@ const idParams = z.object({ id: objectId });
+ export const studentResultsSchemas = { params: idParams, query: z.object({ termId: objectId.optional() }) };
+ export const reportCardPdfSchemas = { params: idParams, query: z.object({ termId: objectId }) };
+ 
+-const componentDef = z.object({ key: z.string(), name: z.string(), max: z.number() });
++// ---- the new report card: layout, generate, attendance, comments, one card, a class of cards
++const levelParams = z.object({ level: z.enum(REPORT_LEVELS) });
++const templateBody = z.object({
++  title: z.string().trim().min(3).max(100),
++  classIds: z.array(objectId).max(30),
++  subjectIds: z.array(objectId).max(60),
++  nextTermBegins: z.iso.date().nullable(),
++}).strict();
++export const getTemplateSchemas = { params: levelParams };
++export const saveTemplateSchemas = { params: levelParams, body: templateBody };
++
++const generateBody = z.object({ classArmId: objectId, termId: objectId, sessionId: objectId.optional() }).strict();
++export const generateCardsSchemas = { body: generateBody };
++
++const count = z.number().int().min(0).max(1000);
++const consistent = (total: number, f: { present: number; late?: number | undefined; absent: number }): boolean => f.present + f.absent <= total && (f.late ?? 0) <= f.present;
++const consistency = { message: 'Present and absent together cannot exceed the times held, and late cannot exceed present', path: ['present'] };
++const schoolFigures = z.object({ opened: count, present: count, late: count.optional(), absent: count }).strict().refine((f) => consistent(f.opened, f), consistency);
++const activityFigures = z.object({ held: count, present: count, late: count.optional(), absent: count }).strict().refine((f) => consistent(f.held, f), consistency);
++const attendanceBody = z.object({ school: schoolFigures.nullable().optional(), activities: activityFigures.nullable().optional() }).strict()
++  .refine((b) => b.school !== undefined || b.activities !== undefined, { message: 'Send school or activities', path: ['school'] });
++export const cardAttendanceSchemas = { params: idParams, body: attendanceBody };
++
++const comment = z.string().trim().max(300).nullable().optional();
++const commentsBody = z.object({ classTeacherComment: comment, principalComment: comment }).strict()
++  .refine((b) => b.classTeacherComment !== undefined || b.principalComment !== undefined, { message: 'Send a comment', path: ['classTeacherComment'] });
++export const cardCommentsSchemas = { params: idParams, body: commentsBody };
++
++export const cardIdSchemas = { params: idParams };
++export const classCardsPdfSchemas = { params: z.object({ classArmId: objectId }), query: z.object({ termId: objectId }) };
++
++const componentDef = z.object({ key: z.string(), name: z.string(), max: z.number(), type: z.enum(['CA', 'EXAM']).optional(), order: z.number().int().optional() });
+ const stage = z.enum(['IN_PROGRESS', 'SUBMITTED', 'MODERATED', 'PUBLISHED']);
+ const att = z.object({ present: z.number().int(), absent: z.number().int(), late: z.number().int(), excused: z.number().int(), days: z.number().int(), rate: z.number().nullable() });
+ 
++const cardStatus = z.enum(['DRAFT', 'SUBMITTED', 'APPROVED', 'PUBLISHED']);
++const nullableNum = z.number().int().nullable();
++const attendanceBlock = { present: nullableNum, late: nullableNum, absent: nullableNum };
++const cardView = z.object({
++  id: z.string().nullable().describe('Null until the cards of the class have been generated'), classArmId: z.string(), termId: z.string(),
++  status: cardStatus.describe('DRAFT until every subject is submitted, APPROVED once moderated, PUBLISHED when parents can see it'),
++  locked: z.boolean(), provisional: z.boolean(),
++  studentId: z.string(), studentName: z.string(), admissionNo: z.string(), className: z.string(), department: z.string().nullable().describe('The arm\'s department, for example Science. Printed beside the class'), termName: z.string(), sessionName: z.string(),
++  title: z.string(), columns: z.array(componentDef), totalMax: z.number(),
++  rows: z.array(z.object({ subjectId: z.string(), subject: z.string(), components: z.array(z.number().nullable()).describe('In the order of columns'), caSubtotal: z.number().nullable().describe('The continuous assessment components added up'), examScore: z.number().nullable(), total: z.number().nullable(), grade: z.string().nullable(), remark: z.string().nullable() })),
++  subjectsOffered: z.number().int(), marksObtained: z.number(), marksObtainable: z.number().describe('Subjects taken times the total of the columns'), percentage: z.number().nullable().describe('Two decimals'),
++  average: z.number().nullable().describe('Marks obtained over subjects taken, two decimals'), overallGrade: z.string().nullable(), overallRemark: z.string().nullable(),
++  assessmentVersion: z.number().int().nullable().describe('The assessment structure the results were graded under. It never changes for a finished term'),
++  classSize: z.number().int(), position: z.number().int().nullable(),
++  attendance: z.object({ school: z.object({ opened: nullableNum, ...attendanceBlock }), activities: z.object({ held: nullableNum, ...attendanceBlock }) }),
++  conduct: z.enum(CONDUCT).nullable(), classTeacher: z.string().nullable(),
++  classTeacherComment: z.object({ text: z.string().nullable(), date: z.string().nullable() }),
++  principalComment: z.object({ text: z.string().nullable(), name: z.string().nullable(), date: z.string().nullable() }),
++  nextTermBegins: z.string().nullable(),
++});
++const templateView = z.object({
++  level: z.enum(REPORT_LEVELS), title: z.string(), classIds: z.array(z.string()), subjectIds: z.array(z.string()), nextTermBegins: z.string().nullable(),
++  configured: z.boolean(), classes: z.array(z.object({ id: z.string(), name: z.string() })), subjects: z.array(z.object({ id: z.string(), name: z.string() })),
++  scoreColumns: z.array(componentDef), gradingScale: z.array(z.object({ grade: z.string(), min: z.number(), remark: z.string() })),
++});
++
+ export function registerResultsOperations(registry: OpenApiRegistry): void {
+   const tags = ['results'];
+   const teacher = PERMISSIONS['scores:enter'];
+   const done = (data: z.ZodType, description = 'Done') => ({ status: 200, description, data });
+   const num = z.number().int();
+ 
+-  registry.register({ method: 'get', path: '/scores/grid', operationId: 'getScoreGrid', summary: 'The score grid for one class, subject and term, with each student\'s CA task average', tags, roles: teacher, request: { query: gridQuery }, success: done(z.object({ classArm: z.object({ id: z.string(), name: z.string() }), term: z.object({ id: z.string(), name: z.string() }), subject: z.object({ id: z.string(), name: z.string(), code: z.string() }), components: z.array(componentDef), caTaskCount: num, rows: z.array(z.object({ studentId: z.string(), studentName: z.string(), admissionNo: z.string(), components: z.record(z.string(), z.number().nullable()), total: z.number(), complete: z.boolean(), grade: z.string().nullable(), taskAverage: z.number().nullable(), tasksGraded: num, status: z.string().nullable(), editable: z.boolean() })) }), 'The grid'), errors: ['NOT_FOUND'] });
++  registry.register({ method: 'get', path: '/scores/grid', operationId: 'getScoreGrid', summary: 'The score grid for one class, subject and term, with each student\'s CA task average', tags, roles: teacher, request: { query: gridQuery }, success: done(z.object({ classArm: z.object({ id: z.string(), name: z.string() }), term: z.object({ id: z.string(), name: z.string() }), subject: z.object({ id: z.string(), name: z.string(), code: z.string() }), components: z.array(componentDef), version: num.nullable(), caTotal: z.number().nullable(), examTotal: z.number().nullable(), caTaskCount: num, rows: z.array(z.object({ studentId: z.string(), studentName: z.string(), admissionNo: z.string(), components: z.record(z.string(), z.number().nullable()), caSubtotal: z.number(), examScore: z.number(), total: z.number(), complete: z.boolean(), grade: z.string().nullable(), taskAverage: z.number().nullable(), tasksGraded: num, status: z.string().nullable(), editable: z.boolean() })) }), 'The grid'), errors: ['NOT_FOUND'] });
+   registry.register({ method: 'put', path: '/scores/grid', operationId: 'saveScoreGrid', summary: 'Save scores. Leave a component out to keep it, send null to clear it. Locked results return RESULT_LOCKED', tags, roles: teacher, request: { body: saveGridBody }, success: done(z.object({ saved: num }), 'Saved'), errors: ['NOT_FOUND', 'CONFLICT', 'RESULT_LOCKED'] });
+   registry.register({ method: 'post', path: '/scores/import', operationId: 'importScores', summary: 'Upload a CSV (field "file") with admissionNo and score columns. Returns a preview and every problem; saves nothing', tags, roles: teacher, request: { query: gridQuery }, upload: true, success: done(z.object({ rowCount: num, validCount: num, errors: z.array(z.object({ row: num, field: z.string(), issue: z.string() })), truncated: z.boolean(), preview: z.array(z.object({ admissionNo: z.string(), studentName: z.string(), components: z.record(z.string(), z.number().nullable()), total: z.number(), grade: z.string().nullable() })), importToken: z.string().nullable() }), 'Validation report'), errors: ['IMPORT_INVALID', 'NOT_FOUND'] });
+   registry.register({ method: 'post', path: '/scores/import/confirm', operationId: 'confirmScoreImport', summary: 'Save a clean import', tags, roles: teacher, request: { body: confirmBody }, success: done(z.object({ saved: num }), 'Saved'), errors: ['IMPORT_TOKEN_EXPIRED', 'CONFLICT', 'RESULT_LOCKED'] });
+@@ -68,4 +125,15 @@ export function registerResultsOperations(registry: OpenApiRegistry): void {
+   registry.register({ method: 'get', path: '/results/annual/{classArmId}/{sessionId}', operationId: 'getAnnualResults', summary: 'The yearly average for a class in a session: each subject averaged over the terms, then the subjects averaged. Published scores only. A student is complete only with published results in every term', tags, roles: PERMISSIONS['results:annual'], request: { params: annualParams }, success: done(z.object({ session: z.object({ id: z.string(), name: z.string() }), classArm: z.object({ id: z.string(), name: z.string() }), terms: z.array(z.object({ id: z.string(), name: z.string(), locked: z.boolean() })), subjects: z.array(z.object({ id: z.string(), name: z.string(), code: z.string() })), complete: z.boolean(), students: z.array(z.object({ studentId: z.string(), name: z.string(), admissionNo: z.string(), average: z.number().nullable(), grade: z.string().nullable(), remark: z.string().nullable(), position: num.nullable(), termsWithResults: num, complete: z.boolean(), missingTermIds: z.array(z.string()), termAverages: z.array(z.object({ termId: z.string(), average: z.number() })), subjects: z.array(z.object({ subjectId: z.string(), average: z.number(), termsCounted: num })) })) }), 'The sheet'), errors: ['NOT_FOUND'] });
+   registry.register({ method: 'get', path: '/students/{id}/results', operationId: 'getStudentResults', summary: 'Published scores, grades, positions and trend per term. Parents and students see published terms only', tags, roles: PERMISSIONS['results:read'], request: { params: idParams, query: studentResultsSchemas.query }, success: done(z.object({ terms: z.array(z.object({ termId: z.string(), termName: z.string(), sessionName: z.string(), classArmName: z.string(), published: z.boolean(), components: z.array(componentDef), subjects: z.array(z.object({ subjectId: z.string(), subjectName: z.string(), subjectCode: z.string(), components: z.record(z.string(), z.number().nullable()), total: z.number(), grade: z.string(), remark: z.string() })), grandTotal: z.number(), average: z.number().nullable(), position: num, classSize: num, reportCard: z.object({ available: z.boolean(), withheld: z.boolean() }) })), trend: z.array(z.object({ termId: z.string(), termName: z.string(), sessionName: z.string(), average: z.number().nullable(), position: num })) }), 'Results'), errors: ['NOT_FOUND'] });
+   registry.register({ method: 'get', path: '/students/{id}/report-card.pdf', operationId: 'getReportCardPdf', summary: 'The report card as a PDF for a term. Published results only (admins can preview). Withheld cards return CONFLICT', tags, roles: PERMISSIONS['report-cards:read'], request: { params: idParams, query: reportCardPdfSchemas.query }, binaryResponse: 'application/pdf', success: { status: 200, description: 'The PDF', data: z.null() }, errors: ['NOT_FOUND', 'CONFLICT'] });
++
++  const cards = PERMISSIONS['report-cards:view'];
++  registry.register({ method: 'get', path: '/report-cards/templates/{level}', operationId: 'getReportCardTemplate', summary: 'The report card layout for PRIMARY, JSS or SSS: its title, the classes that use it, the subjects it prints in order (empty: each class prints its own subjects) and the date next term begins. The score columns and grading scale are read-only here, and are changed in /settings/grading-scale', tags, roles: PERMISSIONS['report-templates:read'], request: { params: levelParams }, success: done(templateView, 'The layout') });
++  registry.register({ method: 'put', path: '/report-cards/templates/{level}', operationId: 'saveReportCardTemplate', summary: 'Replace a level\'s layout. A class can belong to one level only', tags, roles: PERMISSIONS['report-templates:write'], request: { params: levelParams, body: templateBody }, success: done(templateView, 'Saved'), errors: ['VALIDATION_ERROR', 'CONFLICT'] });
++  registry.register({ method: 'post', path: '/report-cards/generate', operationId: 'generateReportCards', summary: 'Create the card of every student in a class for a term, so each has an id. Safe to repeat: nothing already entered is changed. A teacher can do this only for the class they lead', tags, roles: PERMISSIONS['report-cards:generate'], request: { body: generateBody }, success: done(z.object({ classArm: z.object({ id: z.string(), name: z.string() }), term: z.object({ id: z.string(), name: z.string() }), published: z.boolean(), locked: z.boolean(), classSize: num, cards: z.array(z.object({ id: z.string(), studentId: z.string(), name: z.string(), admissionNo: z.string(), status: cardStatus, position: num, marksObtained: z.number(), marksObtainable: z.number(), percentage: z.number().nullable() })) }), 'The cards'), errors: ['NOT_FOUND', 'VALIDATION_ERROR'] });
++  registry.register({ method: 'get', path: '/report-cards/class/{classArmId}/pdf', operationId: 'getClassReportCardsPdf', summary: 'Staff only: every card of a class and term in one PDF, one A4 page each, best position first. Unpublished cards are marked provisional. A teacher gets only the class they lead', tags, roles: PERMISSIONS['report-cards:generate'], request: { params: classCardsPdfSchemas.params, query: classCardsPdfSchemas.query }, binaryResponse: 'application/pdf', success: { status: 200, description: 'The PDF', data: z.null() }, errors: ['NOT_FOUND'] });
++  registry.register({ method: 'get', path: '/report-cards/{id}', operationId: 'getReportCard', summary: 'One report card as JSON. The class teacher and admins see it at any stage; a student or a parent sees it only once published, and not while it is withheld for fees', tags, roles: cards, request: { params: idParams }, success: done(cardView, 'The card'), errors: ['NOT_FOUND', 'CONFLICT'] });
++  registry.register({ method: 'get', path: '/report-cards/{id}/pdf', operationId: 'getReportCardPdfById', summary: 'One report card as a printable A4 PDF, with the school logo, motto, principal\'s signature and stamp. Same access rules as the JSON card', tags, roles: cards, request: { params: idParams }, binaryResponse: 'application/pdf', success: { status: 200, description: 'The PDF', data: z.null() }, errors: ['NOT_FOUND', 'CONFLICT'] });
++  registry.register({ method: 'patch', path: '/report-cards/{id}/attendance', operationId: 'setReportCardAttendance', summary: 'Class teacher: type in the school and/or activities attendance. Anything sent for school replaces the figures taken from the attendance module; send null to go back to them. Not allowed once results are locked', tags, roles: PERMISSIONS['report-cards:compile'], request: { params: idParams, body: attendanceBody }, success: done(cardView, 'Saved'), errors: ['NOT_FOUND', 'VALIDATION_ERROR', 'RESULT_LOCKED'] });
++  registry.register({ method: 'patch', path: '/report-cards/{id}/comments', operationId: 'setReportCardComments', summary: 'The class teacher sets classTeacherComment, an admin sets principalComment. Neither may set the other\'s. Up to 300 characters; null clears. Not allowed once results are locked', tags, roles: PERMISSIONS['report-cards:comment'], request: { params: idParams, body: commentsBody }, success: done(cardView, 'Saved'), errors: ['NOT_FOUND', 'FORBIDDEN', 'VALIDATION_ERROR', 'RESULT_LOCKED'] });
++  registry.register({ method: 'get', path: '/students/{id}/report-cards', operationId: 'listStudentReportCards', summary: 'A student\'s report cards, oldest term first. Parents and students get published cards only, and not those withheld for fees', tags, roles: [ROLES.SUPER_ADMIN, ROLES.ADMIN, ROLES.PARENT, ROLES.STUDENT], request: { params: idParams }, success: done(z.array(cardView), 'The cards'), errors: ['NOT_FOUND'] });
+ }
+\ No newline at end of file
+diff --git a/src/modules/results/results.service.ts b/src/modules/results/results.service.ts
+index 2d8855e..3189641 100644
+--- a/src/modules/results/results.service.ts
++++ b/src/modules/results/results.service.ts
+@@ -3,7 +3,7 @@ import type { enrolmentRepository } from '../academics/enrolment.repository';
+ import type { attendanceRepository } from '../attendance/attendance.repository';
+ import { recordSafely, type AuditPort } from '../audit/audit.port';
+ import type { NotificationService } from '../notifications/notification.service';
+-import { gradeFor, type AssessmentConfig } from '../settings/assessment';
++import { gradeFor } from '../settings/assessment';
+ import type { linkRepository } from '../users/link.repository';
+ import type { reportCardRepository } from './reportCard.repository';
+ import { attendanceSummaryOf, termDates, type ResultsContext } from './results.context';
+@@ -17,7 +17,6 @@ interface Context { ip: string; requestId: string }
+ export interface ResultsServiceDeps {
+   ctx: ResultsContext;
+   scores: typeof scoreRepository;
+-  settings: { getAssessment(): Promise<AssessmentConfig> };
+   reportCards: Pick<typeof reportCardRepository, 'snapshotAttendance'>;
+   attendance: Pick<typeof attendanceRepository, 'summaryForMany'>;
+   enrolments: Pick<typeof enrolmentRepository, 'studentIdsInArms'>;
+@@ -29,7 +28,7 @@ export interface ResultsServiceDeps {
+ const stageLabel = (minRank: number): string => (minRank < 0 ? 'NOT_STARTED' : (['DRAFT', 'SUBMITTED', 'MODERATED', 'PUBLISHED'] as const)[minRank] ?? 'DRAFT');
+ 
+ export function createResultsService(deps: ResultsServiceDeps) {
+-  const { ctx, scores, settings, reportCards, attendance, links, notifier, audit } = deps;
++  const { ctx, scores, reportCards, attendance, links, notifier, audit } = deps;
+ 
+   const log = (action: string, actor: Actor, c: Context, armId: string, metadata: Record<string, unknown>) =>
+     recordSafely(audit, { action, actorId: actor.id, entityType: 'results', entityId: armId, ip: c.ip, requestId: c.requestId, metadata });
+@@ -82,7 +81,7 @@ export function createResultsService(deps: ResultsServiceDeps) {
+ 
+       let adjusted = 0;
+       if (input.adjustments && input.adjustments.length > 0) {
+-        const [config, docs, base] = await Promise.all([settings.getAssessment(), scores.forArmTerm(armId, termId), ctx.armTerm(armId, termId)]);
++        const [config, docs, base] = await Promise.all([ctx.configFor(armId, termId), scores.forArmTerm(armId, termId), ctx.armTerm(armId, termId)]);
+         const plan = planWrites({
+           armId, termId, entries: input.adjustments, existing: new Map(docs.map((d) => [scoreKey(d.studentId, d.subjectId), d])),
+           enrolled: new Set(base.studentIds), config, canEdit: adminCanEdit,
+@@ -103,7 +102,7 @@ export function createResultsService(deps: ResultsServiceDeps) {
+       if (before.allPublished) return { published: 0, alreadyPublished: true };
+       await requireReady(armId, termId, 2, 'moderated');
+ 
+-      const config = await settings.getAssessment();
++      const config = await ctx.configFor(armId, termId);
+       const docs = (await scores.forArmTerm(armId, termId)).filter((d) => d.status === SCORE_STATUS.MODERATED);
+       const applied = await scores.stampMany(
+         docs.map((d) => ({ id: d.id, rev: d.rev, ...gradeFor(d.total, config.bands) })),
+@@ -130,7 +129,7 @@ export function createResultsService(deps: ResultsServiceDeps) {
+       if (published.length === 0) throw new AppError('CONFLICT', { message: 'Nothing is published for this class and term' });
+       if (published.every((d) => d.locked)) return { changed: 0 };
+ 
+-      const config = await settings.getAssessment();
++      const config = await ctx.configFor(armId, termId);
+       const applied = await scores.stampMany(
+         published.map((d) => ({ id: d.id, rev: d.rev, ...gradeFor(d.total, config.bands) })),
+         SCORE_STATUS.PUBLISHED, SCORE_STATUS.PUBLISHED, true,
+diff --git a/src/modules/results/score.repository.ts b/src/modules/results/score.repository.ts
+index df160a2..1ef03c6 100644
+--- a/src/modules/results/score.repository.ts
++++ b/src/modules/results/score.repository.ts
+@@ -11,6 +11,8 @@ interface ScoreDocument {
+   termId: Types.ObjectId;
+   components: Components;
+   total: number;
++  /** The assessment version the score was entered under. Scores from before versions existed have none and belong to version 1. */
++  configVersionId?: Types.ObjectId | null;
+   grade: string | null; // stamped at publish
+   remark: string | null;
+   status: ScoreStatus;
+@@ -28,6 +30,7 @@ const schema = new mongoose.Schema<ScoreDocument>(
+     studentId: oid('User'), classArmId: oid('ClassArm'), subjectId: oid('Subject'), termId: oid('Term'),
+     components: { type: mongoose.Schema.Types.Mixed, default: {} },
+     total: { type: Number, default: 0 },
++    configVersionId: { type: mongoose.Schema.Types.ObjectId, default: null },
+     grade: { type: String, default: null },
+     remark: { type: String, default: null },
+     status: { type: String, enum: Object.values(SCORE_STATUS), default: SCORE_STATUS.DRAFT },
+@@ -47,11 +50,13 @@ const ScoreModel: Model<ScoreDocument> =
+ export interface ScoreRecord {
+   id: string; studentId: string; classArmId: string; subjectId: string; termId: string;
+   components: Components; total: number; grade: string | null; remark: string | null;
+-  status: ScoreStatus; locked: boolean; rev: number;
++  status: ScoreStatus; locked: boolean; rev: number; configVersionId: string | null;
+ }
+ export interface ScoreWrite {
+   studentId: string; classArmId: string; subjectId: string; termId: string;
+   components: Components; total: number;
++  /** The version the scores are graded under. Set on every write, so a term never mixes structures. */
++  configVersionId?: string | undefined;
+   /** What the writer saw. The write only applies if nobody changed it since. */
+   expect: { rev: number; status: ScoreStatus; locked: boolean };
+ }
+@@ -61,6 +66,7 @@ const toRecord = (r: Row): ScoreRecord => ({
+   id: r._id.toString(), studentId: r.studentId.toString(), classArmId: r.classArmId.toString(),
+   subjectId: r.subjectId.toString(), termId: r.termId.toString(), components: r.components ?? {},
+   total: r.total, grade: r.grade ?? null, remark: r.remark ?? null, status: r.status, locked: r.locked, rev: r.rev,
++  configVersionId: r.configVersionId?.toString() ?? null,
+ });
+ 
+ const forGrid = async (classArmId: string, subjectId: string, termId: string): Promise<ScoreRecord[]> =>
+@@ -98,7 +104,7 @@ async function saveMany(writes: ScoreWrite[], editedBy: string): Promise<void> {
+     writes.map((w) => ({
+       updateOne: {
+         filter: { studentId: w.studentId, subjectId: w.subjectId, termId: w.termId, rev: w.expect.rev, status: w.expect.status, locked: w.expect.locked },
+-        update: { $set: { classArmId: w.classArmId, components: w.components, total: w.total, editedBy }, $inc: { rev: 1 } },
++        update: { $set: { classArmId: w.classArmId, components: w.components, total: w.total, editedBy, ...(w.configVersionId ? { configVersionId: w.configVersionId } : {}) }, $inc: { rev: 1 } },
+         upsert: true,
+       },
+     })),
+@@ -134,4 +140,10 @@ async function setLocked(classArmId: string, termId: string, locked: boolean): P
+   return result.modifiedCount;
+ }
+ 
+-export const scoreRepository = { forGrid, forArmTerm, forStudent, publishedForStudentsInTerms, anyExists, lockedExists, saveMany, transition, stampMany, setLocked };
+\ No newline at end of file
++/** For the backfill script: gives every score from before versions existed the version it was entered under. Safe to repeat. */
++async function pinUnpinned(versionId: string): Promise<number> {
++  const result = await ScoreModel.updateMany({ configVersionId: null }, { $set: { configVersionId: versionId } });
++  return result.modifiedCount;
++}
++
++export const scoreRepository = { pinUnpinned, forGrid, forArmTerm, forStudent, publishedForStudentsInTerms, anyExists, lockedExists, saveMany, transition, stampMany, setLocked };
+\ No newline at end of file
+diff --git a/src/modules/results/scores.import.ts b/src/modules/results/scores.import.ts
+index 34d7833..116cbb0 100644
+--- a/src/modules/results/scores.import.ts
++++ b/src/modules/results/scores.import.ts
+@@ -30,7 +30,7 @@ export function createScoresImportService(deps: {
+   secret: string;
+   scoresService: Pick<ScoresService, 'teacherContext' | 'saveGrid'>;
+   scores: Pick<typeof scoreRepository, 'forGrid'>;
+-  settings: { getAssessment(): Promise<AssessmentConfig> };
++  configFor: (armId: string, termId: string) => Promise<AssessmentConfig>;
+   students: Pick<typeof studentRepository, 'userIdsByAdmissionNos' | 'profileMap'>;
+ }) {
+   const keyOf = (token: string): string => `import:scores:${createHmac('sha256', deps.secret).update(`import:${token}`).digest('hex')}`;
+@@ -38,7 +38,7 @@ export function createScoresImportService(deps: {
+   return {
+     async upload(actor: Actor, q: GridQuery, buffer: Buffer) {
+       const base = await deps.scoresService.teacherContext(actor, q);
+-      const config = await deps.settings.getAssessment();
++      const config = await deps.configFor(q.classArmId, q.termId);
+ 
+       let text: string;
+       try { text = new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
+diff --git a/src/modules/results/scores.plan.ts b/src/modules/results/scores.plan.ts
+index 7280bde..0a91f80 100644
+--- a/src/modules/results/scores.plan.ts
++++ b/src/modules/results/scores.plan.ts
+@@ -1,5 +1,5 @@
+ import { AppError, type ErrorDetail } from '../../common/errors/AppError';
+-import type { AssessmentConfig } from '../settings/assessment';
++import { isEnabled, type AssessmentConfig } from '../settings/assessment';
+ import { totalOf, type Components } from './results.engine';
+ import { SCORE_STATUS, type ScoreRecord, type ScoreWrite } from './score.repository';
+ 
+@@ -31,7 +31,7 @@ export function planWrites(args: {
+   const seen = new Set<string>();
+   const writes: ScoreWrite[] = [];
+   const changes: PlanChange[] = [];
+-  const max = new Map(args.config.components.map((c) => [c.key, c.max]));
++  const max = new Map(args.config.components.filter(isEnabled).map((c) => [c.key, c.max]));
+ 
+   args.entries.forEach((entry, i) => {
+     const key = scoreKey(entry.studentId, entry.subjectId);
+@@ -45,7 +45,7 @@ export function planWrites(args: {
+     let valid = true;
+     for (const [component, value] of provided) {
+       const limit = max.get(component);
+-      if (limit === undefined) { details.push({ field: `entries.${i}.components.${component}`, issue: 'Unknown score component' }); valid = false; }
++      if (limit === undefined) { details.push({ field: `entries.${i}.components.${component}`, issue: 'Unknown or disabled score component' }); valid = false; }
+       else if (value !== null && (value < 0 || value > limit)) { details.push({ field: `entries.${i}.components.${component}`, issue: `Must be between 0 and ${limit}` }); valid = false; }
+       else if (value !== null && !oneDecimal(value)) { details.push({ field: `entries.${i}.components.${component}`, issue: 'At most one decimal place' }); valid = false; }
+     }
+@@ -63,7 +63,7 @@ export function planWrites(args: {
+ 
+     writes.push({
+       studentId: entry.studentId, classArmId: args.armId, subjectId: entry.subjectId, termId: args.termId,
+-      components: after, total: totalOf(after, args.config).total,
++      components: after, total: totalOf(after, args.config).total, configVersionId: args.config.versionId,
+       expect: existing ? { rev: existing.rev, status: existing.status, locked: existing.locked } : { rev: 0, status: SCORE_STATUS.DRAFT, locked: false },
+     });
+     changes.push({ studentId: entry.studentId, subjectId: entry.subjectId, before, after });
+diff --git a/src/modules/results/scores.service.ts b/src/modules/results/scores.service.ts
+index 878091b..cb42455 100644
+--- a/src/modules/results/scores.service.ts
++++ b/src/modules/results/scores.service.ts
+@@ -7,12 +7,11 @@ import type { assignmentRepository } from '../academics/assignment.repository';
+ import type { structureRepository } from '../academics/structure.repository';
+ import { recordSafely, type AuditPort } from '../audit/audit.port';
+ import type { NotificationService } from '../notifications/notification.service';
+-import type { AssessmentConfig } from '../settings/assessment';
+ import type { studentRepository } from '../users/student.repository';
+ import type { taskRepository } from '../tasks/task.repository';
+ import type { userRepository } from '../users/user.repository';
+ import type { ResultsContext } from './results.context';
+-import { totalOf, type Components } from './results.engine';
++import { splitOf, totalOf, type Components } from './results.engine';
+ import { SCORE_STATUS, type ScoreWrite, type scoreRepository } from './score.repository';
+ import { planWrites, scoreKey, teacherCanEdit } from './scores.plan';
+ import { gradeFor } from '../settings/assessment';
+@@ -24,7 +23,6 @@ export interface GridQuery { classArmId: string; subjectId: string; termId: stri
+ export interface ScoresServiceDeps {
+   ctx: ResultsContext;
+   scores: typeof scoreRepository;
+-  settings: { getAssessment(): Promise<AssessmentConfig> };
+   assignments: Pick<typeof assignmentRepository, 'holds'>;
+   structure: Pick<typeof structureRepository, 'subjectsByIds'>;
+   students: Pick<typeof studentRepository, 'profileMap'>;
+@@ -46,7 +44,7 @@ export async function writeScores(scores: Pick<typeof scoreRepository, 'saveMany
+ // const fail = (field: string, issue: string): AppError => new AppError('VALIDATION_ERROR', { details: [{ field, issue }] });
+ 
+ export function createScoresService(deps: ScoresServiceDeps) {
+-  const { ctx, scores, settings, assignments, structure, students, tasks, users, notifier, audit } = deps;
++  const { ctx, scores, assignments, structure, students, tasks, users, notifier, audit } = deps;
+ 
+   /** Only a teacher who holds this subject in this class (this session) gets in. Anyone else sees "not found". */
+   async function teacherContext(actor: Actor, q: GridQuery) {
+@@ -61,7 +59,7 @@ export function createScoresService(deps: ScoresServiceDeps) {
+     async grid(actor: Actor, q: GridQuery) {
+       const base = await teacherContext(actor, q);
+       const [config, docs, profiles, ca, subject] = await Promise.all([
+-        settings.getAssessment(), scores.forGrid(q.classArmId, q.subjectId, q.termId), students.profileMap(base.studentIds),
++        ctx.configFor(q.classArmId, q.termId), scores.forGrid(q.classArmId, q.subjectId, q.termId), students.profileMap(base.studentIds),
+         tasks.caAverages(q.classArmId, q.subjectId, base.term.sessionId), structure.subjectsByIds([q.subjectId]),
+       ]);
+       const subjectInfo = subject.get(q.subjectId);
+@@ -73,10 +71,11 @@ export function createScoresService(deps: ScoresServiceDeps) {
+           const doc = byStudent.get(studentId);
+           const components: Components = Object.fromEntries(config.components.map((c) => [c.key, doc?.components[c.key] ?? null]));
+           const { total, complete } = totalOf(components, config);
++          const { ca: caSubtotal, exam: examScore } = splitOf(components, config);
+           const taskInfo = ca.byStudent.get(studentId);
+           return {
+             studentId, studentName: profiles.get(studentId)?.name ?? '', admissionNo: profiles.get(studentId)?.admissionNo ?? '',
+-            components, total, complete, grade: complete ? gradeFor(total, config.bands).grade : null,
++            components, caSubtotal, examScore, total, complete, grade: complete ? gradeFor(total, config.bands).grade : null,
+             taskAverage: taskInfo?.average ?? null, tasksGraded: taskInfo?.graded ?? 0,
+             status: doc?.status ?? null, editable: teacherCanEdit(doc) === 'OK',
+           };
+@@ -86,14 +85,15 @@ export function createScoresService(deps: ScoresServiceDeps) {
+       return {
+         classArm: { id: base.arm.id, name: base.arm.name }, term: { id: base.term.id, name: base.term.name },
+         subject: { id: q.subjectId, name: subjectInfo.name, code: subjectInfo.code },
+-        components: config.components, caTaskCount: ca.taskCount, rows,
++        components: config.components, version: config.version ?? null, caTotal: config.caTotal ?? null, examTotal: config.examTotal ?? null,
++        caTaskCount: ca.taskCount, rows,
+       };
+     },
+ 
+     /** Saves some or all component scores for some or all students. Leave a component out to keep it, send null to clear it. */
+     async saveGrid(actor: Actor, input: GridQuery & { entries: { studentId: string; components: Record<string, number | null> }[] }, c: Context) {
+       const base = await teacherContext(actor, input);
+-      const [config, docs] = await Promise.all([settings.getAssessment(), scores.forGrid(input.classArmId, input.subjectId, input.termId)]);
++      const [config, docs] = await Promise.all([ctx.configFor(input.classArmId, input.termId), scores.forGrid(input.classArmId, input.subjectId, input.termId)]);
+ 
+       const plan = planWrites({
+         armId: input.classArmId, termId: input.termId,
+@@ -114,7 +114,7 @@ export function createScoresService(deps: ScoresServiceDeps) {
+     async submit(actor: Actor, input: GridQuery, c: Context) {
+       const base = await teacherContext(actor, input);
+       const [config, docs, profiles] = await Promise.all([
+-        settings.getAssessment(), scores.forGrid(input.classArmId, input.subjectId, input.termId), students.profileMap(base.studentIds),
++        ctx.configFor(input.classArmId, input.termId), scores.forGrid(input.classArmId, input.subjectId, input.termId), students.profileMap(base.studentIds),
+       ]);
+       if (base.studentIds.length === 0) throw new AppError('CONFLICT', { message: 'No students are enrolled in this class for this session' });
+       if (docs.some((d) => d.locked)) throw new AppError('RESULT_LOCKED');
+diff --git a/src/modules/results/studentResults.service.ts b/src/modules/results/studentResults.service.ts
+index 7979f97..adcc96f 100644
+--- a/src/modules/results/studentResults.service.ts
++++ b/src/modules/results/studentResults.service.ts
+@@ -1,12 +1,9 @@
+ import { AppError } from '../../common/errors/AppError';
+ import type { ScopeService } from '../../common/scope/scope.service';
+-import { ROLES, SCHOOL_NAME, type Role } from '../../config/constants';
++import { ROLES, type Role } from '../../config/constants';
+ import type { sessionRepository } from '../academics/session.repository';
+-import type { attendanceRepository } from '../attendance/attendance.repository';
+-import type { staffRepository } from '../users/staff.repository';
+-import type { reportCardRepository } from './reportCard.repository';
+-import { renderReportCard } from './reportCard.pdf';
+-import { attendanceSummaryOf, termDates, type ArmTermResults, type ResultsContext } from './results.context';
++import type { ReportCardsService } from './reportCards.service';
++import type { ArmTermResults, ResultsContext } from './results.context';
+ import type { scoreRepository } from './score.repository';
+ 
+ interface Actor { id: string; role: Role }
+@@ -18,15 +15,13 @@ export const openReportGate: ReportGate = { isWithheld: async () => false };
+ export function createStudentResultsService(deps: {
+   ctx: ResultsContext;
+   scores: Pick<typeof scoreRepository, 'forStudent'>;
+-  reportCards: Pick<typeof reportCardRepository, 'forStudentTerm'>;
+   sessions: Pick<typeof sessionRepository, 'findSession'>;
+-  staff: Pick<typeof staffRepository, 'nameMap'>;
+-  attendance: Pick<typeof attendanceRepository, 'summaryForMany'>;
++  /** Builds and prints the card, so the PDF here and the card endpoints can never differ. */
++  cards: Pick<ReportCardsService, 'assemble' | 'render'>;
+   scope: Pick<ScopeService, 'assertCanAccessStudent'>;
+   gate: ReportGate;
+-  school?: { getName(): Promise<string> }
+ }) {
+-  const { ctx, scores, reportCards, sessions, staff, attendance, scope, gate } = deps;
++  const { ctx, scores, sessions, cards, scope, gate } = deps;
+ 
+   const seesUnpublished = (role: Role): boolean => role === ROLES.ADMIN || role === ROLES.SUPER_ADMIN;
+   const guarded = (role: Role): boolean => role === ROLES.PARENT || role === ROLES.STUDENT;
+@@ -90,28 +85,9 @@ export function createStudentResultsService(deps: {
+         throw new AppError('CONFLICT', { message: 'This report card is withheld until outstanding fees are cleared. Please contact the school.' });
+       }
+ 
+-      const [card, sessionRecord, teacherNames] = await Promise.all([
+-        reportCards.forStudentTerm(studentId, termId), sessions.findSession(results.term.sessionId),
+-        results.arm.classTeacherId ? staff.nameMap([results.arm.classTeacherId]) : Promise.resolve(new Map<string, string>()),
+-      ]);
+-      const { from, to } = termDates(results.term);
+-      const attendanceSummary = results.published && card?.attendance
+-        ? card.attendance
+-        : attendanceSummaryOf((await attendance.summaryForMany([studentId], from, to)).get(studentId));
+-
+-      const buffer = await renderReportCard({
+-        school: deps.school ? await deps.school.getName() : SCHOOL_NAME, studentName: me.name, admissionNo: me.admissionNo, className: results.classArmName,
+-        termName: results.term.name, sessionName: sessionRecord?.name ?? '',
+-        componentHeaders: results.config.components.map((c) => `${c.key} /${c.max}`),
+-        rows: results.subjects.flatMap((sub) => {
+-          const line = me.lines.get(sub.id);
+-          return line ? [{ subject: sub.name, components: results.config.components.map((c) => line.components[c.key] ?? null), total: line.total, grade: line.grade, remark: line.remark }] : [];
+-        }),
+-        grandTotal: me.grandTotal, average: me.average, position: me.position, classSize: results.students.length,
+-        attendance: attendanceSummary, conduct: card?.conduct ?? null, remark: card?.remark ?? null,
+-        classTeacher: results.arm.classTeacherId ? (teacherNames.get(results.arm.classTeacherId) ?? null) : null,
+-        provisional: !results.published,
+-      });
++      const [card] = await cards.assemble(results, [studentId]);
++      if (!card) throw new AppError('NOT_FOUND');
++      const buffer = await cards.render([card]);
+       return { filename: `report-card-${me.admissionNo.replace(/[^A-Za-z0-9]/g, '-')}.pdf`, buffer };
+     },
+   };
+diff --git a/src/modules/settings/assessment.ts b/src/modules/settings/assessment.ts
+index 22e14b0..ed24cdb 100644
+--- a/src/modules/settings/assessment.ts
++++ b/src/modules/settings/assessment.ts
+@@ -1,13 +1,25 @@
+-export interface AssessmentComponent { key: string; name: string; max: number }
++export type ComponentType = 'CA' | 'EXAM';
++/** The most score components one structure can have, active or not. */
++export const MAX_COMPONENTS = 12;
++
++/** `type`, `order` and `enabled` are optional so a structure saved before versions existed keeps working. */
++export interface AssessmentComponent { key: string; name: string; max: number; type?: ComponentType; order?: number; enabled?: boolean }
+ export interface GradeBand { grade: string; min: number; remark: string }
+-export interface AssessmentConfig { components: AssessmentComponent[]; bands: GradeBand[] }
++/**
++ * `components` holds the components that are in use (enabled, in display order), because that is what score entry,
++ * totals and report cards work from. The version the structure came from travels with it, so a result can say which rules it was graded by.
++ */
++export interface AssessmentConfig {
++  components: AssessmentComponent[]; bands: GradeBand[];
++  versionId?: string; version?: number; caTotal?: number; examTotal?: number;
++}
+ 
+-/** Used until the super admin saves their own. Two continuous assessments and an exam, out of 100. */
++/** Used until the school saves its own. Two continuous assessments and an exam, out of 100. */
+ export const DEFAULT_ASSESSMENT: AssessmentConfig = {
+   components: [
+-    { key: 'CA1', name: 'First CA', max: 20 },
+-    { key: 'CA2', name: 'Second CA', max: 20 },
+-    { key: 'EXAM', name: 'Exam', max: 60 },
++    { key: 'CA1', name: 'First CA', max: 20, type: 'CA', order: 1, enabled: true },
++    { key: 'CA2', name: 'Second CA', max: 20, type: 'CA', order: 2, enabled: true },
++    { key: 'EXAM', name: 'Exam', max: 60, type: 'EXAM', order: 3, enabled: true },
+   ],
+   bands: [
+     { grade: 'A', min: 70, remark: 'Excellent' },
+@@ -19,16 +31,53 @@ export const DEFAULT_ASSESSMENT: AssessmentConfig = {
+   ],
+ };
+ 
+-export function assessmentIssues(config: AssessmentConfig): { field: string; issue: string }[] {
++/** A structure saved before components had a type: the one that looks like an exam is the exam, everything else is continuous assessment. */
++export const typeOf = (c: AssessmentComponent): ComponentType => c.type ?? (/exam/i.test(`${c.key} ${c.name}`) ? 'EXAM' : 'CA');
++export const isEnabled = (c: AssessmentComponent): boolean => c.enabled !== false;
++
++/** Every component with its type, order and enabled flag filled in, in display order. */
++export function normalizeComponents(components: readonly AssessmentComponent[]): Required<AssessmentComponent>[] {
++  return components
++    .map((c, i) => ({ key: c.key, name: c.name, max: c.max, type: typeOf(c), order: c.order ?? i + 1, enabled: isEnabled(c) }))
++    .sort((a, b) => a.order - b.order);
++}
++
++/** The components in use, in display order. */
++export const activeComponents = (components: readonly AssessmentComponent[]): Required<AssessmentComponent>[] => normalizeComponents(components).filter((c) => c.enabled);
++
++const sumOf = (components: readonly AssessmentComponent[], type: ComponentType): number =>
++  components.filter((c) => isEnabled(c) && typeOf(c) === type).reduce((sum, c) => sum + c.max, 0);
++export const caTotalOf = (components: readonly AssessmentComponent[]): number => sumOf(components, 'CA');
++export const examTotalOf = (components: readonly AssessmentComponent[]): number => sumOf(components, 'EXAM');
++
++/** Everything wrong with a structure. A structure with any issue cannot be activated. */
++export function assessmentIssues(config: { components: readonly AssessmentComponent[]; bands: readonly GradeBand[]; caTotal?: number | undefined; examTotal?: number | undefined }): { field: string; issue: string }[] {
+   const issues: { field: string; issue: string }[] = [];
+ 
++  if (config.components.length > MAX_COMPONENTS) issues.push({ field: 'components', issue: `At most ${MAX_COMPONENTS} components` });
+   const keys = new Set<string>();
++  const orders = new Set<number>();
+   config.components.forEach((c, i) => {
+     if (keys.has(c.key)) issues.push({ field: `components.${i}.key`, issue: 'Duplicate key' });
+     keys.add(c.key);
++    if (c.name.trim().length < 2) issues.push({ field: `components.${i}.name`, issue: 'Every component needs a name' });
++    if (!Number.isInteger(c.max) || c.max <= 0) issues.push({ field: `components.${i}.max`, issue: 'The maximum score must be a whole number above zero' });
++    if (c.order !== undefined) {
++      if (orders.has(c.order)) issues.push({ field: `components.${i}.order`, issue: 'Two components have the same position' });
++      orders.add(c.order);
++    }
+   });
+-  const total = config.components.reduce((sum, c) => sum + c.max, 0);
+-  if (total !== 100) issues.push({ field: 'components', issue: `Maximum scores must add up to 100 (they add up to ${total})` });
++
++  const active = config.components.filter(isEnabled);
++  if (active.length === 0) issues.push({ field: 'components', issue: 'At least one component must be enabled' });
++  const total = active.reduce((sum, c) => sum + c.max, 0);
++  if (total !== 100) issues.push({ field: 'components', issue: `Maximum scores of the enabled components must add up to 100 (they add up to ${total})` });
++  if (config.caTotal !== undefined && config.caTotal !== caTotalOf(config.components)) {
++    issues.push({ field: 'caTotal', issue: `Continuous assessment components add up to ${caTotalOf(config.components)}, not ${config.caTotal}` });
++  }
++  if (config.examTotal !== undefined && config.examTotal !== examTotalOf(config.components)) {
++    issues.push({ field: 'examTotal', issue: `Exam components add up to ${examTotalOf(config.components)}, not ${config.examTotal}` });
++  }
+ 
+   const grades = new Set<string>();
+   const mins = new Set<number>();
+@@ -46,4 +95,4 @@ export function assessmentIssues(config: AssessmentConfig): { field: string; iss
+ export function gradeFor(total: number, bands: readonly GradeBand[]): GradeBand {
+   const sorted = [...bands].sort((a, b) => b.min - a.min);
+   return sorted.find((band) => total >= band.min) ?? { grade: '', min: 0, remark: '' };
+-}
+\ No newline at end of file
++}
+diff --git a/src/modules/settings/settings.module.ts b/src/modules/settings/settings.module.ts
+index 11e232b..68810a3 100644
+--- a/src/modules/settings/settings.module.ts
++++ b/src/modules/settings/settings.module.ts
+@@ -11,13 +11,14 @@ import type { AuthModule } from '../auth/auth.module';
+ import { settingsRepository } from './settings.repository';
+ import type { ImageStore } from '../../integrations/imageStore';
+ import { brandingAssetSchemas, setGradingScaleSchemas, updateBrandingSchemas, updateSettingsSchemas } from './settings.schema';
++import type { AssessmentService } from '../assessment/assessment.service';
+ import { createSettingsService } from './settings.service';
+ 
+ const uploadImage = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 0 } });
+ 
+-export function createSettingsModule(deps: { audit: AuditService; auth: AuthModule; images?: ImageStore; assessmentInUse?: () => Promise<boolean>; onStudentPasswordChangeOff?: () => Promise<number> }) {
++export function createSettingsModule(deps: { audit: AuditService; auth: AuthModule; images?: ImageStore; assessment: AssessmentService; onStudentPasswordChangeOff?: () => Promise<number> }) {
+   const auth = deps.auth.middleware.authenticate;
+-  const service = createSettingsService({ repo: settingsRepository, audit: deps.audit, assessmentInUse: deps.assessmentInUse, onStudentPasswordChangeOff: deps.onStudentPasswordChangeOff, images: deps.images });
++  const service = createSettingsService({ repo: settingsRepository, audit: deps.audit, assessment: deps.assessment, onStudentPasswordChangeOff: deps.onStudentPasswordChangeOff, images: deps.images });
+ 
+   const router = Router();
+   router.get('/settings/grading-scale', auth, authorize('grading-scale:read'), validate({}), async (_req, res) => {
+diff --git a/src/modules/settings/settings.schema.ts b/src/modules/settings/settings.schema.ts
+index 0636042..2f00cad 100644
+--- a/src/modules/settings/settings.schema.ts
++++ b/src/modules/settings/settings.schema.ts
+@@ -3,18 +3,21 @@ import { PERMISSIONS, ROLES } from '../../config/constants';
+ import type { OpenApiRegistry } from '../../openapi/registry';
+ 
+ // ---- grading scale
+-const component = z.object({
++export const component = z.object({
+   key: z.string().regex(/^[A-Z][A-Z0-9]{0,7}$/, 'Use capital letters and digits, like CA1'),
+   name: z.string().trim().min(2).max(30),
+   max: z.number().int().min(1).max(100),
++  type: z.enum(['CA', 'EXAM']).optional(),
++  order: z.number().int().min(1).max(99).optional(),
++  enabled: z.boolean().optional(),
+ });
+-const band = z.object({
++export const band = z.object({
+   grade: z.string().regex(/^[A-Z][A-Za-z0-9+-]{0,3}$/),
+   min: z.number().int().min(0).max(100),
+   remark: z.string().trim().min(1).max(30),
+ });
+ export const assessmentBody = z.object({
+-  components: z.array(component).min(1).max(6),
++  components: z.array(component).min(1).max(12),
+   bands: z.array(band).min(2).max(12),
+ });
+ export const setGradingScaleSchemas = { body: assessmentBody };
+diff --git a/src/modules/settings/settings.service.ts b/src/modules/settings/settings.service.ts
+index f1666bd..9dbc0c5 100644
+--- a/src/modules/settings/settings.service.ts
++++ b/src/modules/settings/settings.service.ts
+@@ -4,7 +4,8 @@ import type { ImageStore } from '../../integrations/imageStore';
+ import { sanitizeText } from '../../common/utils/text';
+ import { ROLES, type Role } from '../../config/constants';
+ import { recordSafely, type AuditPort } from '../audit/audit.port';
+-import { DEFAULT_ASSESSMENT, assessmentIssues, type AssessmentConfig } from './assessment';
++import type { AssessmentService } from '../assessment/assessment.service';
++import type { AssessmentConfig } from './assessment';
+ import type { SchoolBranding, SchoolPolicy, SchoolProfile, settingsRepository } from './settings.repository';
+ 
+ export type ProfilePatch = { [K in keyof SchoolProfile]?: SchoolProfile[K] | undefined };
+@@ -65,15 +66,15 @@ function mergeProfile(before: SchoolProfile, patch: ProfilePatch): SchoolProfile
+ export function createSettingsService(deps: {
+   repo: typeof settingsRepository;
+   audit: AuditPort;
+-  /** True once any score exists, because changing the score components would corrupt totals. */
+-  assessmentInUse?: () => Promise<boolean>;
++  /** Where the score components and grade bands live now: versions, so a change never touches results already entered. */
++  assessment: Pick<AssessmentService, 'current' | 'replaceOriginal'>;
+   /** Called when the super admin switches the student password-change rule off. Returns how many students were freed. */
+   onStudentPasswordChangeOff?: () => Promise<number>;
+   /** Where logos, signatures and stamps are kept. Without it, uploading answers SERVICE_UNAVAILABLE. */
+   images?: ImageStore;
+ }) {
+   const { repo, audit } = deps;
+-  const getAssessment = async (): Promise<AssessmentConfig> => (await repo.getAssessment()) ?? DEFAULT_ASSESSMENT;
++  const getAssessment = (): Promise<AssessmentConfig> => deps.assessment.current();
+   const getBranding = async (): Promise<BrandingView> => {
+     const [profile, branding] = await Promise.all([repo.getProfile(), repo.getBranding()]);
+     return { ...profile, ...branding };
+@@ -118,23 +119,8 @@ export function createSettingsService(deps: {
+     },
+     getPolicy: (): Promise<SchoolPolicy> => repo.getPolicy(),
+ 
+-    async setAssessment(config: AssessmentConfig, actor: Actor, ctx: Context): Promise<AssessmentConfig> {
+-      const issues = assessmentIssues(config);
+-      if (issues.length > 0) throw new AppError('VALIDATION_ERROR', { details: issues });
+-
+-      const before = await getAssessment();
+-      const componentsChanged = JSON.stringify(before.components) !== JSON.stringify(config.components);
+-      if (componentsChanged && deps.assessmentInUse && (await deps.assessmentInUse())) {
+-        throw new AppError('CONFLICT', { message: 'Scores already exist, so the score components cannot change. You can still change the grade bands.' });
+-      }
+-
+-      await repo.saveAssessment(config, actor.id);
+-      await recordSafely(audit, {
+-        action: 'GRADING_SCALE_CHANGED', actorId: actor.id, entityType: 'settings', entityId: 'assessment',
+-        ip: ctx.ip, requestId: ctx.requestId, before: { ...before }, after: { ...config },
+-      });
+-      return config;
+-    },
++    /** Kept for the older grading-scale screen. It edits the original version while it is the only one. */
++    setAssessment: (config: AssessmentConfig, actor: Actor, ctx: Context): Promise<AssessmentConfig> => deps.assessment.replaceOriginal(actor, config, ctx),
+ 
+     /** Everyone gets the school profile. Only the super admin gets the policy flags. */
+     async view(role: Role) {
+diff --git a/src/openapi/index.ts b/src/openapi/index.ts
+index 3fbf100..628af9f 100644
+--- a/src/openapi/index.ts
++++ b/src/openapi/index.ts
+@@ -20,6 +20,7 @@ import { registerTaskOperations } from '../modules/tasks/task.schema';
+ import { registerSettingsOperations } from '../modules/settings/settings.schema';
+ import { registerLibraryOperations } from '../modules/library/library.schema';
+ import { registerPromotionOperations } from '../modules/promotions/promotion.schema';
++import { registerAssessmentOperations } from '../modules/assessment/assessment.schema';
+ import { registerResultsOperations } from '../modules/results/results.schema';
+ import { registerCbtOperations } from '../modules/cbt/cbt.schema';
+ import { registerTimetableOperations } from '../modules/timetable/timetable.schema';
+@@ -53,6 +54,7 @@ export function createOperationRegistry(): OpenApiRegistry {
+   registerAttendanceOperations(registry);
+     registerTaskOperations(registry);
+   registerSettingsOperations(registry);
++  registerAssessmentOperations(registry);
+   registerResultsOperations(registry);
+   registerPromotionOperations(registry);
+   registerLibraryOperations(registry);
+diff --git a/src/routes.ts b/src/routes.ts
+index 2a6f30d..bd1b91b 100644
+--- a/src/routes.ts
++++ b/src/routes.ts
+@@ -8,6 +8,7 @@ import type { ImageStore } from './integrations/imageStore';
+ import type { Mailer } from './integrations/mailer';
+ import { createAcademicsModule } from './modules/academics/academics.module';
+ import { createAdmissionsModule } from './modules/admissions/admissions.module';
++import { createAssessmentModule } from './modules/assessment/assessment.module';
+ import { createAuditRouter } from './modules/audit/audit.routes';
+ import type { AuditService } from './modules/audit/audit.service';
+ import type { AuthModule } from './modules/auth/auth.module';
+@@ -20,7 +21,6 @@ import { createLibraryModule } from './modules/library/library.module';
+ import { createPromotionsModule } from './modules/promotions/promotions.module';
+ import { createPortalModule } from './modules/portal/portal.module';
+ import { createResultsModule } from './modules/results/results.module';
+-import { scoreRepository } from './modules/results/score.repository';
+ import { createSettingsModule } from './modules/settings/settings.module';
+ import { createTasksModule } from './modules/tasks/tasks.module';
+ import { createUsersModule } from './modules/users/users.module';
+@@ -56,9 +56,12 @@ export function createRoutes({ health, auth, audit, store, rateLimitRedis, maile
+   router.use(academics.router);
+ 
+   // Settings come before the modules that read them, and that includes users (the student password rule).
++  // The assessment structure (score components and grade bands) is kept in versions, and settings and results both read it.
++  const assessment = createAssessmentModule({ audit, auth });
++  router.use(assessment.router);
++
+   const settings = createSettingsModule({
+-    audit, auth, images,
+-    assessmentInUse: () => scoreRepository.anyExists(),
++    audit, auth, images, assessment: assessment.service,
+     onStudentPasswordChangeOff: () => userRepository.clearMustChangePasswordForRole(ROLES.STUDENT),
+   });
+   router.use(settings.router);
+@@ -92,7 +95,7 @@ export function createRoutes({ health, auth, audit, store, rateLimitRedis, maile
+   router.use(tasks.router);
+ 
+   const results = createResultsModule({
+-    audit, auth, scope: users.scope, notifier: communication.notifier, settings: settings.service, store,
++    audit, auth, scope: users.scope, notifier: communication.notifier, settings: settings.service, assessment: assessment.service, store,
+     reportGate: fees.reportGate,
+   });
+   router.use(results.router);
+@@ -102,7 +105,7 @@ export function createRoutes({ health, auth, audit, store, rateLimitRedis, maile
+ 
+   router.use(createLibraryModule({ audit, auth }).router);
+ 
+-  const cbt = createCbtModule({ audit, auth, scope: users.scope, notifier: communication.notifier, settings: settings.service, store, jobs: examJobs, images });
++  const cbt = createCbtModule({ audit, auth, scope: users.scope, notifier: communication.notifier, assessment: assessment.service, store, jobs: examJobs, images });
+   router.use(cbt.router);
+ 
+   router.use(
+diff --git a/tests/unit/assessment.test.ts b/tests/unit/assessment.test.ts
+new file mode 100644
+index 0000000..d837100
+--- /dev/null
++++ b/tests/unit/assessment.test.ts
+@@ -0,0 +1,126 @@
++import { describe, expect, it } from 'vitest';
++import { configOf, pickVersion } from '../../src/modules/assessment/assessment.service';
++import type { VersionRecord } from '../../src/modules/assessment/assessment.repository';
++import { splitOf, totalOf } from '../../src/modules/results/results.engine';
++import {
++  DEFAULT_ASSESSMENT, activeComponents, assessmentIssues, gradeFor, normalizeComponents, type AssessmentComponent,
++} from '../../src/modules/settings/assessment';
++
++const c = (key: string, max: number, type: 'CA' | 'EXAM', order: number, enabled = true): AssessmentComponent => ({ key, name: `Name ${key}`, max, type, order, enabled });
++const issuesOf = (components: AssessmentComponent[], extra: { caTotal?: number; examTotal?: number } = {}) =>
++  assessmentIssues({ components, bands: DEFAULT_ASSESSMENT.bands, ...extra });
++
++const version = (over: Partial<VersionRecord> & { number: number }): VersionRecord => ({
++  id: `v${over.number}`, name: `Version ${over.number}`, status: 'ACTIVE', components: normalizeComponents(DEFAULT_ASSESSMENT.components), bands: DEFAULT_ASSESSMENT.bands,
++  caTotal: 40, examTotal: 60, classIds: [], effectiveTermId: null, effectiveFrom: null, notes: null, activatedAt: null, ...over,
++});
++
++describe('assessment structures', () => {
++  it('accepts the default CA1, CA2, Exam structure', () => {
++    expect(issuesOf(DEFAULT_ASSESSMENT.components)).toEqual([]);
++  });
++
++  it('accepts a structure with more continuous assessments, with no code change', () => {
++    const four = [c('CA1', 10, 'CA', 1), c('CA2', 10, 'CA', 2), c('CA3', 10, 'CA', 3), c('CA4', 10, 'CA', 4), c('EXAM', 60, 'EXAM', 5)];
++    expect(issuesOf(four, { caTotal: 40, examTotal: 60 })).toEqual([]);
++    const named = [c('ASSIGN', 10, 'CA', 1), c('TEST1', 10, 'CA', 2), c('TEST2', 10, 'CA', 3), c('PRACT', 10, 'CA', 4), c('EXAM', 60, 'EXAM', 5)];
++    expect(issuesOf(named)).toEqual([]);
++  });
++
++  it('rejects a structure whose enabled maximums do not add up to 100', () => {
++    expect(issuesOf([c('CA1', 20, 'CA', 1), c('EXAM', 60, 'EXAM', 2)]).map((i) => i.field)).toContain('components');
++  });
++
++  it('does not count a disabled component towards the 100', () => {
++    const withDisabled = [c('CA1', 20, 'CA', 1), c('CA2', 20, 'CA', 2, false), c('CA3', 20, 'CA', 3), c('EXAM', 60, 'EXAM', 4)];
++    expect(issuesOf(withDisabled)).toEqual([]);
++  });
++
++  it('rejects duplicate keys, a repeated position, a zero maximum and an empty name', () => {
++    const bad = [c('CA1', 40, 'CA', 1), { ...c('CA1', 0, 'CA', 1), name: ' ' }, c('EXAM', 60, 'EXAM', 2)];
++    const fields = issuesOf(bad).map((i) => i.field);
++    expect(fields).toEqual(expect.arrayContaining(['components.1.key', 'components.1.order', 'components.1.max', 'components.1.name']));
++  });
++
++  it('rejects CA and exam allocations that do not match the components', () => {
++    const fields = issuesOf(DEFAULT_ASSESSMENT.components, { caTotal: 30, examTotal: 70 }).map((i) => i.field);
++    expect(fields).toEqual(expect.arrayContaining(['caTotal', 'examTotal']));
++  });
++
++  it('rejects a structure with no enabled component', () => {
++    expect(issuesOf([c('CA1', 100, 'CA', 1, false)]).map((i) => i.field)).toContain('components');
++  });
++
++  it('works out the type of a structure saved before types existed', () => {
++    const legacy = normalizeComponents([{ key: 'CA1', name: 'First CA', max: 20 }, { key: 'EXAM', name: 'Exam', max: 80 }]);
++    expect(legacy.map((x) => x.type)).toEqual(['CA', 'EXAM']);
++    expect(legacy.map((x) => x.order)).toEqual([1, 2]);
++  });
++
++  it('keeps only enabled components, in display order', () => {
++    const list = activeComponents([c('EXAM', 60, 'EXAM', 3), c('CA2', 20, 'CA', 2, false), c('CA1', 40, 'CA', 1)]);
++    expect(list.map((x) => x.key)).toEqual(['CA1', 'EXAM']);
++  });
++});
++
++describe('score calculation', () => {
++  const config = { components: [c('CA1', 15, 'CA', 1), c('CA2', 15, 'CA', 2), c('CA3', 10, 'CA', 3), c('EXAM', 60, 'EXAM', 4)], bands: DEFAULT_ASSESSMENT.bands };
++
++  it('adds every component: 13 + 12 + 9 + 54 = 88, grade A', () => {
++    const scores = { CA1: 13, CA2: 12, CA3: 9, EXAM: 54 };
++    expect(totalOf(scores, config)).toEqual({ total: 88, complete: true });
++    expect(splitOf(scores, config)).toEqual({ ca: 34, exam: 54 });
++    expect(gradeFor(88, config.bands)).toMatchObject({ grade: 'A', remark: 'Excellent' });
++  });
++
++  it('is incomplete until every active component has a score', () => {
++    expect(totalOf({ CA1: 13, CA2: 12, CA3: null, EXAM: 54 }, config)).toEqual({ total: 79, complete: false });
++  });
++
++  it('ignores a component the structure does not use', () => {
++    const noCa3 = { components: activeComponents([c('CA1', 40, 'CA', 1), c('CA3', 0 + 1, 'CA', 2, false), c('EXAM', 60, 'EXAM', 3)]), bands: config.bands };
++    expect(totalOf({ CA1: 30, CA3: 1, EXAM: 50 }, noCa3).total).toBe(80);
++  });
++
++  it('grades at the band edges from the configured scale, not a fixed one', () => {
++    expect(gradeFor(70, DEFAULT_ASSESSMENT.bands).grade).toBe('A');
++    expect(gradeFor(69.9, DEFAULT_ASSESSMENT.bands).grade).toBe('B');
++    expect(gradeFor(39, DEFAULT_ASSESSMENT.bands).grade).toBe('F');
++    expect(gradeFor(75, [{ grade: 'P', min: 50, remark: 'Pass' }, { grade: 'X', min: 0, remark: 'Not yet' }]).grade).toBe('P');
++  });
++});
++
++describe('which version applies', () => {
++  const term1 = new Date('2026-09-14');
++  const term2 = new Date('2027-01-11');
++  const term3 = new Date('2027-04-26');
++  const v1 = version({ number: 1 });
++  const v2 = version({ number: 2, effectiveFrom: term2 });
++
++  it('keeps the original structure for terms before a new one starts', () => {
++    expect(pickVersion([v1, v2], null, term1)?.number).toBe(1);
++  });
++
++  it('uses the new structure from its first term on', () => {
++    expect(pickVersion([v1, v2], null, term2)?.number).toBe(2);
++    expect(pickVersion([v1, v2], null, term3)?.number).toBe(2);
++  });
++
++  it('gives a class its own structure without touching other classes', () => {
++    const jss1Only = version({ number: 3, effectiveFrom: term2, classIds: ['jss1'] });
++    expect(pickVersion([v1, v2, jss1Only], 'jss1', term2)?.number).toBe(3);
++    expect(pickVersion([v1, v2, jss1Only], 'jss2', term2)?.number).toBe(2);
++    expect(pickVersion([v1, v2, jss1Only], null, term2)?.number).toBe(2);
++  });
++
++  it('never picks a draft', () => {
++    expect(pickVersion([v1, version({ number: 2, status: 'DRAFT', effectiveFrom: term2 })], null, term3)?.number).toBe(1);
++  });
++
++  it('describes the structure with only the components in use', () => {
++    const v = version({ number: 4, components: normalizeComponents([c('CA1', 40, 'CA', 1), c('CA2', 0 + 1, 'CA', 2, false), c('EXAM', 60, 'EXAM', 3)]) });
++    const cfg = configOf(v);
++    expect(cfg.components.map((x) => x.key)).toEqual(['CA1', 'EXAM']);
++    expect(cfg).toMatchObject({ versionId: 'v4', version: 4, caTotal: 40, examTotal: 60 });
++  });
++});
+-- 
+2.43.0
+

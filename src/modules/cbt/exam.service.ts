@@ -9,9 +9,10 @@ import type { structureRepository } from '../academics/structure.repository';
 import { recordSafely, type AuditPort } from '../audit/audit.port';
 import type { NotificationService } from '../notifications/notification.service';
 import { planWrites, scoreKey, teacherCanEdit, type PlanEntry } from '../results/scores.plan';
+import { typeOf } from '../settings/assessment';
 import { writeScores } from '../results/scores.service';
 import type { scoreRepository } from '../results/score.repository';
-import type { AssessmentConfig } from '../settings/assessment';
+import type { AssessmentService } from '../assessment/assessment.service';
 import type { staffRepository } from '../users/staff.repository';
 import type { userRepository } from '../users/user.repository';
 import type { attemptRepository } from './attempt.repository';
@@ -34,15 +35,15 @@ export interface ExamServiceDeps {
   questions: Pick<typeof questionRepository, 'forExamWithKey' | 'removeForExam' | 'distinctMarks'>;
   /** Removes an exam's pictures from the image store when the exam is deleted. */
   pictures?: { purgeExam(examId: string): Promise<void> };
-  attempts: Pick<typeof attemptRepository, 'allForExam' | 'countForExam'>;
+  attempts: Pick<typeof attemptRepository, 'allForExam' | 'countForExam' | 'findById'>;
   /** Is a retake still waiting or unused? Results cannot be released while one is. */
   hasOpenRetakes?: (examId: string) => Promise<boolean>;
-  enrolments: Pick<typeof enrolmentRepository, 'studentIdsInArms'>;
+  enrolments: Pick<typeof enrolmentRepository, 'studentIdsInArms' | 'forStudents'>;
   sessions: Pick<typeof sessionRepository, 'findCurrentSession' | 'findTermByDate'>;
   structure: Pick<typeof structureRepository, 'subjectsByIds' | 'armsByIds' | 'classesByIds'>;
   assignments: Pick<typeof assignmentRepository, 'holds'>;
   staff: Pick<typeof staffRepository, 'nameMap'>;
-  settings: { getAssessment(): Promise<AssessmentConfig> };
+  assessment: Pick<AssessmentService, 'forArmTerm'>;
   scores: Pick<typeof scoreRepository, 'forGrid' | 'saveMany'>;
   users: Pick<typeof userRepository, 'findIdsByRoles'>;
   notifier: Pick<NotificationService, 'notify'>;
@@ -64,7 +65,7 @@ const isStaff = (role: Role): boolean => role === ROLES.ADMIN || role === ROLES.
 const when = (d: Date): string => d.toISOString().slice(0, 16).replace('T', ' ');
 
 export function createExamService(deps: ExamServiceDeps) {
-  const { exams, questions, attempts, enrolments, sessions, structure, assignments, staff, settings, scores, users, notifier, paper, audit } = deps;
+  const { exams, questions, attempts, enrolments, sessions, structure, assignments, staff, assessment, scores, users, notifier, paper, audit } = deps;
 
   const log = (action: string, actor: Actor, ctx: Context, id: string, metadata: Record<string, unknown>) =>
     recordSafely(audit, { action, actorId: actor.id, entityType: 'exam', entityId: id, ip: ctx.ip, requestId: ctx.requestId, metadata });
@@ -129,9 +130,12 @@ export function createExamService(deps: ExamServiceDeps) {
     }
 
     if (input.settings.scoreComponent) {
-      const config = await settings.getAssessment();
-      if (!config.components.some((c) => c.key === input.settings.scoreComponent)) {
-        throw fail('settings.scoreComponent', `Must be one of: ${config.components.map((c) => c.key).join(', ')}`);
+      // Every class may use a different structure, so the component must exist in each class's own.
+      for (const armId of armIds) {
+        const config = await assessment.forArmTerm(armId, term.id);
+        if (!config.components.some((c) => c.key === input.settings.scoreComponent)) {
+          throw fail('settings.scoreComponent', `${arms.get(armId)?.name ?? 'A class'} uses: ${config.components.map((c) => c.key).join(', ')}`);
+        }
       }
     }
 
@@ -154,41 +158,104 @@ export function createExamService(deps: ExamServiceDeps) {
     });
   }
 
-  /** Copies each student's score, scaled to the component's maximum, into the score grid as a draft. Never touches submitted or locked scores. */
-  async function feedScores(exam: ExamRecord, actorId: string): Promise<{ fed: number; skipped: number }> {
-    const key = exam.settings.scoreComponent;
-    if (!key || exam.maxScore <= 0) return { fed: 0, skipped: 0 };
-    const config = await settings.getAssessment();
-    const component = config.components.find((c) => c.key === key);
-    if (!component) return { fed: 0, skipped: 0 };
-
-    const submitted = (await attempts.allForExam(exam.id)).filter((a) => a.graded && a.score !== null);
-    let fed = 0;
-    let skipped = 0;
-
+  /** The score component an exam fills: the one the teacher chose, or for a term exam the class's single exam component. A class test needs a choice. */
+  async function componentOf(exam: ExamRecord): Promise<string | null> {
+    if (exam.settings.scoreComponent) return exam.settings.scoreComponent;
+    if (exam.type !== 'TERM_EXAM') return null;
+    const keys = new Set<string>();
     for (const armId of exam.classArmIds) {
-      const enrolled = new Set(await enrolments.studentIdsInArms([armId], exam.sessionId));
-      const docs = await scores.forGrid(armId, exam.subjectId, exam.termId);
-      const existing = new Map(docs.map((d) => [scoreKey(d.studentId, d.subjectId), d]));
-
-      const entries: PlanEntry[] = [];
-      for (const a of submitted) {
-        if (!enrolled.has(a.studentId) || a.score === null) continue;
-        if (teacherCanEdit(existing.get(scoreKey(a.studentId, exam.subjectId))) !== 'OK') { skipped += 1; continue; }
-        if (a.maxScore <= 0) { skipped += 1; continue; }
-        const scaled = Math.min(component.max, Math.round((a.score / a.maxScore) * component.max * 10) / 10);
-        entries.push({ studentId: a.studentId, subjectId: exam.subjectId, components: { [key]: scaled } });
-      }
-      if (entries.length === 0) continue;
-
-      const plan = planWrites({ armId, termId: exam.termId, entries, existing, enrolled, config, canEdit: teacherCanEdit });
-      await writeScores(scores, plan.writes, actorId);
-      fed += plan.writes.length;
+      const examParts = (await assessment.forArmTerm(armId, exam.termId)).components.filter((c) => typeOf(c) === 'EXAM');
+      if (examParts.length !== 1 || !examParts[0]) return null;
+      keys.add(examParts[0].key);
     }
-    return { fed, skipped };
+    return keys.size === 1 ? ([...keys][0] ?? null) : null;
+  }
+
+  interface Finished { studentId: string; score: number; maxScore: number }
+  interface Fed { fed: number; skipped: number; adjusted: number }
+
+  /**
+   * Puts finished students' scores into one class's score sheet, scaled to the component's maximum, as drafts.
+   * Never touches a sheet the teacher has submitted or that is locked. A value a teacher typed, or changed after an exam filled it, stays as it is.
+   */
+  async function feedArm(exam: ExamRecord, key: string, armId: string, finished: Finished[], actorId: string): Promise<Fed> {
+    const config = await assessment.forArmTerm(armId, exam.termId);
+    const component = config.components.find((c) => c.key === key);
+    if (!component) return { fed: 0, skipped: 0, adjusted: 0 };
+    const enrolled = new Set(await enrolments.studentIdsInArms([armId], exam.sessionId));
+    const docs = await scores.forGrid(armId, exam.subjectId, exam.termId);
+    const existing = new Map(docs.map((d) => [scoreKey(d.studentId, d.subjectId), d]));
+
+    let skipped = 0;
+    let adjusted = 0;
+    const entries: PlanEntry[] = [];
+    const scaledOf = new Map<string, number>();
+    for (const f of finished) {
+      if (!enrolled.has(f.studentId)) continue;
+      const doc = existing.get(scoreKey(f.studentId, exam.subjectId));
+      if (f.maxScore <= 0 || teacherCanEdit(doc) !== 'OK') { skipped += 1; continue; }
+      const current = doc?.components[key] ?? null;
+      const before = doc?.autoFed[key];
+      // Filled by an exam and untouched since: safe to update. Anything else was put there by a person.
+      if (before ? current !== before.value : current !== null) { adjusted += 1; continue; }
+      const scaled = Math.min(component.max, Math.round((f.score / f.maxScore) * component.max * 10) / 10);
+      if (before && current === scaled) continue;
+      entries.push({ studentId: f.studentId, subjectId: exam.subjectId, components: { [key]: scaled } });
+      scaledOf.set(f.studentId, scaled);
+    }
+    if (entries.length === 0) return { fed: 0, skipped, adjusted };
+
+    const plan = planWrites({ armId, termId: exam.termId, entries, existing, enrolled, config, canEdit: teacherCanEdit });
+    const writes = plan.writes.map((w) => ({
+      ...w,
+      autoFed: { ...(existing.get(scoreKey(w.studentId, w.subjectId))?.autoFed ?? {}), [key]: { examId: exam.id, value: scaledOf.get(w.studentId) ?? 0 } },
+    }));
+    await writeScores(scores, writes, actorId);
+    return { fed: writes.length, skipped, adjusted };
+  }
+
+  /** Everyone who has finished, for the release step. It fills in anything the per-student step missed. */
+  async function feedScores(exam: ExamRecord, actorId: string): Promise<Fed & { component: string | null }> {
+    const key = await componentOf(exam);
+    const total: Fed = { fed: 0, skipped: 0, adjusted: 0 };
+    if (!key || exam.maxScore <= 0) return { ...total, component: key };
+    const finished = (await attempts.allForExam(exam.id)).flatMap((a) => (a.graded && a.score !== null ? [{ studentId: a.studentId, score: a.score, maxScore: a.maxScore }] : []));
+    for (const armId of exam.classArmIds) {
+      const result = await feedArm(exam, key, armId, finished, actorId);
+      total.fed += result.fed;
+      total.skipped += result.skipped;
+      total.adjusted += result.adjusted;
+    }
+    return { ...total, component: key };
   }
 
   return {
+    /**
+     * Called as soon as a student's attempt has been graded: their score goes into the score sheet at once, so the total and grade
+     * are worked out there with the other components. Quiet when the exam has no component to fill, or the student is not in its classes.
+     */
+    async recordAttempt(attemptId: string): Promise<void> {
+      const attempt = await attempts.findById(attemptId);
+      if (!attempt || !attempt.graded || attempt.score === null || attempt.status !== 'SUBMITTED') return;
+      const exam = await exams.findById(attempt.examId);
+      if (!exam || exam.status !== EXAM_STATUS.PUBLISHED) return;
+      const key = await componentOf(exam);
+      if (!key) return;
+      const armId = (await enrolments.forStudents([attempt.studentId], exam.sessionId)).get(attempt.studentId)?.classArmId;
+      if (!armId || !exam.classArmIds.includes(armId)) return;
+
+      const finished = [{ studentId: attempt.studentId, score: attempt.score, maxScore: attempt.maxScore }];
+      // Another save to the same row at the same moment can win once. Try again, and the release step covers anything still missed.
+      for (let tries = 0; tries < 3; tries += 1) {
+        try {
+          await feedArm(exam, key, armId, finished, exam.teacherId);
+          return;
+        } catch (err) {
+          if (!(err instanceof AppError && err.code === 'CONFLICT') || tries === 2) throw err;
+        }
+      }
+    },
+
     async create(actor: Actor, input: ExamInput, ctx: Context) {
       const fields = await validate(actor, { ...input, settings: { ...DEFAULT_SETTINGS, ...input.settings } });
       const created = await exams.create(fields);
@@ -312,7 +379,7 @@ export function createExamService(deps: ExamServiceDeps) {
     async releaseResults(actor: Actor, id: string, ctx: Context) {
       const exam = await owned(actor, id);
       if (exam.status !== EXAM_STATUS.PUBLISHED) throw new AppError('CONFLICT', { message: 'This exam is not published' });
-      if (exam.resultsReleased) return { released: true, alreadyReleased: true, fed: 0, skipped: 0 };
+      if (exam.resultsReleased) return { released: true, alreadyReleased: true, fed: 0, skipped: 0, adjusted: 0, component: null };
       if (exam.windowEnd > new Date()) throw new AppError('CONFLICT', { message: 'Results can be released once the exam window has closed' });
       // A paused exam's clocks are stopped, so its attempts must not be closed or its results released.
       if (exam.pausedAt) throw new AppError('CONFLICT', { message: 'This exam is paused. Resume it first' });
@@ -325,15 +392,15 @@ export function createExamService(deps: ExamServiceDeps) {
         throw new AppError('CONFLICT', { message: 'Some students are still sitting this exam. Release the results when they have finished' });
       }
       const released = await exams.markReleased(id, new Date());
-      if (!released) return { released: true, alreadyReleased: true, fed: 0, skipped: 0 };
+      if (!released) return { released: true, alreadyReleased: true, fed: 0, skipped: 0, adjusted: 0, component: null };
 
-      const { fed, skipped } = await feedScores(released, actor.id);
+      const { fed, skipped, adjusted, component } = await feedScores(released, actor.id);
       await notifier.notify({
         userIds: await studentsOf(released), type: 'EXAM_RESULTS', title: 'Exam results released',
         body: `Your result for "${released.title}" is available.`, data: { examId: id }, email: false,
       });
-      await log('EXAM_RESULTS_RELEASED', actor, ctx, id, { fed, skipped, component: released.settings.scoreComponent });
-      return { released: true, alreadyReleased: false, fed, skipped };
+      await log('EXAM_RESULTS_RELEASED', actor, ctx, id, { fed, skipped, adjusted, component });
+      return { released: true, alreadyReleased: false, fed, skipped, adjusted, component };
     },
   };
 }

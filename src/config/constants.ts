@@ -40,6 +40,8 @@ export const PERMISSIONS = {
   'students:read': [SA, AD, TE, PA, ST], // service: assigned classes / own children / self
   'students:write': [SA, AD],
   'students:import': [SA, AD],
+  'profile-photo:self': [SA, AD, TE, PA], // your own photo; students use the passport photo flow
+  'profile-photo:manage': [SA, AD], // service: staff and parents only, and only roles the actor may manage
   'passport-photos:submit': [PA, ST], // service: a student for themselves, a parent for a linked child
   'passport-photos:read': [SA, AD, PA, ST], // service: same scope as above, admins see all
   'passport-photos:review': [AD], // approve and reject
@@ -64,6 +66,7 @@ export const PERMISSIONS = {
   // ---- attendance
   'attendance:mark': [AD, TE], // service: teacher only for the class they teach as class teacher
   'attendance:read': [SA, AD, TE, PA, ST],
+  'attendance-breaks:write': [SA, AD], // public holidays and other days the school is closed
   'absence-notices:create': [PA],
   'absence-notices:read': [AD, TE],
   'staff-attendance:write': [AD],
@@ -78,6 +81,11 @@ export const PERMISSIONS = {
   'scores:enter': [TE], // grid, CSV import, submit for moderation
   'report-cards:compile': [TE],
   'report-cards:read': [SA, AD, PA, ST],
+  'report-cards:view': ALL_ROLES, // one card as JSON or PDF (service: the class teacher, an admin, or the student's own parents; parents and students see published cards only)
+  'report-cards:generate': [SA, AD, TE], // build the cards of a class (service: a teacher only for the class they lead)
+  'report-cards:comment': [SA, AD, TE], // class teacher's comment (teacher) and principal's comment (admins)
+  'report-templates:read': [SA, AD, TE],
+  'report-templates:write': [SA, AD],
   'results:read': [SA, AD, TE, PA, ST], // published results (service: scoped)
   'results:moderate': [AD],
   'results:publish': [AD],
@@ -152,7 +160,11 @@ export const PERMISSIONS = {
   'settings:write': [SA],
   'branding:write': [SA, AD], // logo, signature, stamp, motto, address and contacts shown on every printed document
   'grading-scale:read': [SA, AD, TE],
-  'grading-scale:write': [SA],
+  'grading-scale:write': [SA, AD],
+  'assessment:read': [SA, AD, TE],
+  'assessment:configure': [SA, AD], // draft versions of the score components and grade bands
+  'assessment:activate': [SA, AD],
+  'assessment:reprocess': [SA], // move unfinished scores onto another version
   'uploads:presign': ALL_ROLES,
     'tasks:own': [ST], // a student's own task list and analytics
      'results:sheet': [SA, AD],
@@ -167,7 +179,7 @@ export type Permission = keyof typeof PERMISSIONS;
  * Everything else is refused, including every write. Receipts are not listed because students never had
  * access to them: fees belong to the parent account.
  */
-export const READ_ONLY_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>(['session:self', 'students:read', 'results:read', 'report-cards:read']);
+export const READ_ONLY_PERMISSIONS: ReadonlySet<Permission> = new Set<Permission>(['session:self', 'students:read', 'results:read', 'report-cards:read', 'report-cards:view', 'report-templates:read', 'assessment:read']);
 
 export function can(role: Role, permission: Permission): boolean {
   if (!Object.hasOwn(PERMISSIONS, permission)) return false;

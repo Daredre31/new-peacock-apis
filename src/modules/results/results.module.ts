@@ -5,6 +5,7 @@ import { enrolmentRepository } from '../academics/enrolment.repository';
 import { sessionRepository } from '../academics/session.repository';
 import { structureRepository } from '../academics/structure.repository';
 import { attendanceRepository } from '../attendance/attendance.repository';
+import type { AssessmentService } from '../assessment/assessment.service';
 import type { AuditService } from '../audit/audit.service';
 import type { AuthModule } from '../auth/auth.module';
 import type { KeyValueStore } from '../auth/keyValueStore';
@@ -28,35 +29,37 @@ import { createStudentResultsService, openReportGate, type ReportGate } from './
 
 export function createResultsModule(deps: {
   audit: AuditService; auth: AuthModule; scope: ScopeService; notifier: NotificationService;
-  settings: SettingsService; store: KeyValueStore; reportGate?: ReportGate;
+  settings: SettingsService; assessment: AssessmentService; store: KeyValueStore; reportGate?: ReportGate;
 }) {
   const { audit, notifier, settings } = deps;
 
   const ctx = createResultsContext({
-    scores: scoreRepository, settings, sessions: sessionRepository, structure: structureRepository,
+    scores: scoreRepository, assessment: deps.assessment, sessions: sessionRepository, structure: structureRepository,
     assignments: assignmentRepository, enrolments: enrolmentRepository, students: studentRepository,
   });
 
   const scoresService = createScoresService({
-    ctx, scores: scoreRepository, settings, assignments: assignmentRepository, structure: structureRepository,
+    ctx, scores: scoreRepository, assignments: assignmentRepository, structure: structureRepository,
     students: studentRepository, tasks: taskRepository, users: userRepository, notifier, audit,
   });
   const importService = createScoresImportService({
-    store: deps.store, secret: env.REFRESH_TOKEN_SECRET, scoresService, scores: scoreRepository, settings, students: studentRepository,
+    store: deps.store, secret: env.REFRESH_TOKEN_SECRET, scoresService, scores: scoreRepository, configFor: ctx.configFor, students: studentRepository,
   });
   const resultsService = createResultsService({
-    ctx, scores: scoreRepository, settings, reportCards: reportCardRepository, attendance: attendanceRepository,
+    ctx, scores: scoreRepository, reportCards: reportCardRepository, attendance: attendanceRepository,
     enrolments: enrolmentRepository, links: linkRepository, notifier, audit,
   });
-  const reportCardsService = createReportCardsService({ ctx, reportCards: reportCardRepository, scores: scoreRepository, attendance: attendanceRepository, audit });
+  const gate = deps.reportGate ?? openReportGate;
+  const reportCardsService = createReportCardsService({
+    ctx, reportCards: reportCardRepository, scores: scoreRepository, attendance: attendanceRepository, sessions: sessionRepository,
+    staff: staffRepository, structure: structureRepository, settings, assessment: deps.assessment, scope: deps.scope, gate, audit,
+  });
   const studentResults = createStudentResultsService({
-    ctx, scores: scoreRepository, reportCards: reportCardRepository, sessions: sessionRepository, staff: staffRepository,
-    attendance: attendanceRepository, scope: deps.scope, gate: deps.reportGate ?? openReportGate,
-    
+    ctx, scores: scoreRepository, sessions: sessionRepository, cards: reportCardsService, scope: deps.scope, gate,
   });
 
   const annual = createAnnualResultsService({
-    scores: scoreRepository, settings, sessions: sessionRepository, structure: structureRepository,
+    scores: scoreRepository, assessment: deps.assessment, sessions: sessionRepository, structure: structureRepository,
     enrolments: enrolmentRepository, students: studentRepository,
   });
 

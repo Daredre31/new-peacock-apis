@@ -1,0 +1,61 @@
+From d8306718afd9536c653ba83177e16076203c7083 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 26 Nov 2026 22:51:12 +0000
+Subject: [PATCH 4/6] Fix: resuming a paused exam failed with 'Something went
+ wrong'
+
+Resume used two update-pipeline queries, which Mongoose refuses unless a special option is set, so the request failed with a generic 500. Replaced with plain updates that behave like the pause step, which works.
+---
+ src/modules/cbt/attempt.repository.ts | 14 ++++++++++----
+ src/modules/cbt/exam.repository.ts    |  9 +++++++--
+ 2 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/src/modules/cbt/attempt.repository.ts b/src/modules/cbt/attempt.repository.ts
+index ea8e837..ed24882 100644
+--- a/src/modules/cbt/attempt.repository.ts
++++ b/src/modules/cbt/attempt.repository.ts
+@@ -159,10 +159,16 @@ async function removeById(id: string, session: ClientSession): Promise<boolean>
+ 
+ /** After a pause: every attempt that was still running when it began gets the length of the pause added to its end time. */
+ async function extendActive(examId: string, pausedAt: Date, pausedMs: number, session: ClientSession): Promise<number> {
+-  const result = await AttemptModel.updateMany(
+-    { examId, status: ATTEMPT_STATUS.IN_PROGRESS, startedAt: { $lt: pausedAt }, endsAt: { $gt: pausedAt } },
+-    [{ $set: { endsAt: { $add: ['$endsAt', pausedMs] } } }],
+-    { session },
++  // One plain update per attempt, with its own end time as part of the filter, so nothing is moved twice.
++  const running = await AttemptModel.find(
++    { examId, status: ATTEMPT_STATUS.IN_PROGRESS, startedAt: { $lt: pausedAt }, endsAt: { $gt: pausedAt } }, { endsAt: 1 }, { session },
++  ).limit(5000).lean<Row[]>();
++  if (running.length === 0) return 0;
++  const result = await AttemptModel.bulkWrite(
++    running.map((a) => ({
++      updateOne: { filter: { _id: a._id, endsAt: a.endsAt }, update: { $set: { endsAt: new Date(a.endsAt.getTime() + pausedMs) } } },
++    })),
++    { session, ordered: false },
+   );
+   return result.modifiedCount;
+ }
+diff --git a/src/modules/cbt/exam.repository.ts b/src/modules/cbt/exam.repository.ts
+index 503b9c5..26344bc 100644
+--- a/src/modules/cbt/exam.repository.ts
++++ b/src/modules/cbt/exam.repository.ts
+@@ -145,9 +145,14 @@ async function pause(id: string, at: Date, reason: string | null, session: mongo
+ 
+ /** Ends a pause and pushes the window's end back by the length of the pause. Null if the exam was not paused. */
+ async function resume(id: string, pausedMs: number, session: mongoose.ClientSession): Promise<ExamRecord | null> {
++  // Plain updates only. Mongoose refuses an update written as an aggregation pipeline unless a special option is set,
++  // which is what made resuming fail with "Something went wrong". The window end it read must still be the current one,
++  // so a change made in between makes the update find nothing instead of overwriting it.
++  const current = await ExamModel.findOne({ _id: id, pausedAt: { $ne: null } }, { windowEnd: 1 }, { session }).lean<{ windowEnd: Date }>();
++  if (!current) return null;
+   const row = await ExamModel.findOneAndUpdate(
+-    { _id: id, pausedAt: { $ne: null } },
+-    [{ $set: { pausedAt: null, pauseReason: null, windowEnd: { $add: ['$windowEnd', pausedMs] } } }],
++    { _id: id, pausedAt: { $ne: null }, windowEnd: current.windowEnd },
++    { $set: { pausedAt: null, pauseReason: null, windowEnd: new Date(current.windowEnd.getTime() + pausedMs) } },
+     { new: true, session },
+   ).lean<Row>();
+   return row ? toRecord(row) : null;
+-- 
+2.43.0
+

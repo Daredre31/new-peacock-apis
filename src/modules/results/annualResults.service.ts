@@ -2,7 +2,8 @@ import { AppError } from '../../common/errors/AppError';
 import type { enrolmentRepository } from '../academics/enrolment.repository';
 import type { sessionRepository } from '../academics/session.repository';
 import type { structureRepository } from '../academics/structure.repository';
-import { gradeFor, type AssessmentConfig } from '../settings/assessment';
+import type { AssessmentService } from '../assessment/assessment.service';
+import { gradeFor } from '../settings/assessment';
 import type { studentRepository } from '../users/student.repository';
 import { annualOf, rankByTotal, type AnnualScoreInput } from './results.engine';
 import type { scoreRepository } from './score.repository';
@@ -30,13 +31,13 @@ export interface AnnualArmResults {
 
 export function createAnnualResultsService(deps: {
   scores: Pick<typeof scoreRepository, 'publishedForStudentsInTerms'>;
-  settings: { getAssessment(): Promise<AssessmentConfig> };
+  assessment: Pick<AssessmentService, 'configFor' | 'current'>;
   sessions: Pick<typeof sessionRepository, 'findSession' | 'findTermsOfSession'>;
   structure: Pick<typeof structureRepository, 'findArm' | 'subjectsByIds' | 'classesByIds'>;
   enrolments: Pick<typeof enrolmentRepository, 'studentIdsInArms'>;
   students: Pick<typeof studentRepository, 'profileMap'>;
 }) {
-  const { scores, settings, sessions, structure, enrolments, students } = deps;
+  const { scores, assessment, sessions, structure, enrolments, students } = deps;
 
   return {
     /**
@@ -50,12 +51,16 @@ export function createAnnualResultsService(deps: {
 
       const terms = (await sessions.findTermsOfSession(sessionId)).sort((a, b) => a.startDate.getTime() - b.startDate.getTime());
       const studentIds = await enrolments.studentIdsInArms([armId], sessionId);
-      const [config, docs, profiles, classes] = await Promise.all([
-        settings.getAssessment(),
+      const [docs, profiles, classes] = await Promise.all([
         scores.publishedForStudentsInTerms(studentIds, terms.map((t) => t.id)),
         students.profileMap(studentIds),
         structure.classesByIds([arm.classId]),
       ]);
+      // The yearly grade uses the grade bands of the latest term that has published results, as that term's scores were graded.
+      const lastTerm = [...terms].reverse().find((t) => docs.some((d) => d.termId === t.id));
+      const config = lastTerm
+        ? await assessment.configFor({ classId: arm.classId, term: lastTerm, pinnedVersionId: docs.find((d) => d.termId === lastTerm.id)?.configVersionId ?? null, hasScores: true })
+        : await assessment.current();
 
       const byStudent = new Map<string, AnnualScoreInput[]>();
       for (const d of docs) byStudent.set(d.studentId, [...(byStudent.get(d.studentId) ?? []), { termId: d.termId, subjectId: d.subjectId, total: d.total }]);

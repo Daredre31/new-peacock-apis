@@ -84,6 +84,7 @@ export const staffViewSchema = z.object({
   emailVerified: z.boolean(),
   phone: z.string().nullable(),
   status: z.enum(statusValues),
+  photoUrl: z.string().nullable(),
   mustChangePassword: z.boolean(),
   lastLoginAt: z.iso.datetime().nullable(),
   createdAt: z.iso.datetime(),

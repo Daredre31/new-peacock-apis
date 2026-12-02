@@ -15,6 +15,8 @@ export interface UserDocument {
   readOnly: boolean;
   /** A teacher the admin has allowed to run the school library. */
   isLibrarian: boolean;
+  /** The person's profile picture (staff, parents, super admin). Students keep theirs in the student passport. */
+  photoUrl?: string | null;
   failedLoginCount: number;
   lockedUntil?: Date | null;
   lastLoginAt?: Date | null;
@@ -54,6 +56,7 @@ const userSchema = new mongoose.Schema<UserDocument>(
     mustChangePassword: { type: Boolean, default: false },
     readOnly: { type: Boolean, default: false },
     isLibrarian: { type: Boolean, default: false },
+    photoUrl: { type: String, default: null, maxlength: 500 },
     failedLoginCount: { type: Number, default: 0, min: 0 },
     lockedUntil: { type: Date, default: null },
     lastLoginAt: { type: Date, default: null },

@@ -23,6 +23,9 @@ export interface ArmRecord {
   classId: string;
   name: string;
   classTeacherId: string | null;
+  department: string | null;
+  /** Empty when the arm has no subject list of its own. */
+  subjectIds: string[];
 }
 export interface SubjectRecord {
   id: string;
@@ -56,6 +59,8 @@ const toArm = (r: Row<ClassArmDocument>): ArmRecord => ({
   classId: r.classId.toString(),
   name: r.name,
   classTeacherId: r.classTeacherId ? r.classTeacherId.toString() : null,
+  department: r.department ?? null,
+  subjectIds: (r.subjectIds ?? []).map(String),
 });
 const toSubject = (r: Row<SubjectDocument>): SubjectRecord => ({
   id: r._id.toString(),
@@ -131,12 +136,12 @@ async function findArmByName(classId: string, name: string): Promise<ArmRecord |
   return row ? toArm(row) : null;
 }
 
-async function createArm(data: { classId: string; name: string }): Promise<ArmRecord> {
+async function createArm(data: { classId: string; name: string; department?: string | null; subjectIds?: string[] }): Promise<ArmRecord> {
   const doc = await ClassArmModel.create(data);
   return toArm(doc.toObject() as Row<ClassArmDocument>);
 }
 
-async function updateArm(id: string, patch: { name: string }): Promise<ArmRecord | null> {
+async function updateArm(id: string, patch: Partial<{ name: string; department: string | null; subjectIds: string[] }>): Promise<ArmRecord | null> {
   const row = await ClassArmModel.findByIdAndUpdate(id, { $set: patch }, { new: true, runValidators: true }).lean<Row<ClassArmDocument>>();
   return row ? toArm(row) : null;
 }

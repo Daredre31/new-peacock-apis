@@ -1,0 +1,468 @@
+From 731f9e69be74a95a8d42a34c81e0535d16404de1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 06:36:14 +0000
+Subject: [PATCH 5/6] Exam scores go to the score sheet automatically when a
+ student finishes
+
+Each graded attempt is scaled into the score component and written to the sheet as a draft, so total and grade are worked out with the other components. Term exams use the class's single exam component by default; class tests use the component chosen in the exam settings. Values a teacher typed or changed are never overwritten (tracked with autoFed). The release step still fills in anything missed. The sheet lists autoFilled components.
+---
+ src/modules/cbt/attempt.service.ts      |   5 +
+ src/modules/cbt/cbt.module.ts           |   1 +
+ src/modules/cbt/cbt.schema.ts           |   2 +-
+ src/modules/cbt/exam.service.ts         | 133 ++++++++++++++++++------
+ src/modules/results/results.schema.ts   |   2 +-
+ src/modules/results/score.repository.ts |  11 +-
+ src/modules/results/scores.service.ts   |   2 +
+ tests/unit/examScoreSheet.test.ts       | 117 +++++++++++++++++++++
+ 8 files changed, 236 insertions(+), 37 deletions(-)
+ create mode 100644 tests/unit/examScoreSheet.test.ts
+
+diff --git a/src/modules/cbt/attempt.service.ts b/src/modules/cbt/attempt.service.ts
+index fce0475..941990c 100644
+--- a/src/modules/cbt/attempt.service.ts
++++ b/src/modules/cbt/attempt.service.ts
+@@ -35,6 +35,8 @@ export interface AttemptServiceDeps {
+   scheduler: ExamScheduler;
+   retakes: Pick<typeof retakeRepository, 'usableFor' | 'usableForStudentExams' | 'consume'>;
+   history: Pick<typeof attemptHistoryRepository, 'archive'>;
++  /** Called once an attempt has been graded, so its score can go to the score sheet. A failure never affects the student. */
++  onGraded?: (attemptId: string) => Promise<void>;
+ }
+ 
+ const round1 = (n: number): number => Math.round(n * 10) / 10;
+@@ -100,6 +102,9 @@ export function createAttemptService(deps: AttemptServiceDeps) {
+       return attempts.applyGrade(attemptId, gradeAttempt(keyed.filter((q) => given.has(q.id)), target.answers), session);
+     });
+     if (done) await scheduler.cancel(attemptId);
++    if (done?.graded && deps.onGraded) {
++      void deps.onGraded(attemptId).catch((err: unknown) => logger.warn({ err, attemptId }, 'could not record an exam score in the score sheet; releasing the results will'));
++    }
+     return done;
+   }
+ 
+diff --git a/src/modules/cbt/cbt.module.ts b/src/modules/cbt/cbt.module.ts
+index 35f8c62..d5a8174 100644
+--- a/src/modules/cbt/cbt.module.ts
++++ b/src/modules/cbt/cbt.module.ts
+@@ -45,6 +45,7 @@ export function createCbtModule(deps: {
+     exams: examRepository, questions: questionRepository, attempts: attemptRepository, enrolments: enrolmentRepository,
+     sessions: sessionRepository, structure: structureRepository, students: studentRepository, links: linkRepository,
+     scope: deps.scope, paper, scheduler: deps.jobs.scheduler, retakes: retakeRepository, history: attemptHistoryRepository,
++    onGraded: (attemptId) => examService.recordAttempt(attemptId),
+   });
+   // What the background jobs actually do.
+   deps.jobs.register({ autoSubmit: (attemptId) => attemptService.autoSubmit(attemptId), sweep: () => attemptService.sweep() });
+diff --git a/src/modules/cbt/cbt.schema.ts b/src/modules/cbt/cbt.schema.ts
+index 6ce788a..3835fc7 100644
+--- a/src/modules/cbt/cbt.schema.ts
++++ b/src/modules/cbt/cbt.schema.ts
+@@ -205,7 +205,7 @@ export function registerCbtOperations(registry: OpenApiRegistry): void {
+   registry.register({ method: 'post', path: '/cbt/exams/{id}/submit-for-approval', operationId: 'submitExam', summary: 'A class test goes live; a term exam goes to an admin for approval', tags, roles: manage, request: { params: idParams }, success: done(examView, 'Submitted'), errors: ['NOT_FOUND', 'CONFLICT'] });
+   registry.register({ method: 'post', path: '/cbt/exams/{id}/approve', operationId: 'approveExam', summary: 'Approve a term exam. It becomes live and students are notified', tags, roles: PERMISSIONS['cbt:approve'], request: { params: idParams }, success: done(examView, 'Approved'), errors: ['NOT_FOUND', 'CONFLICT'] });
+   registry.register({ method: 'post', path: '/cbt/exams/{id}/reject', operationId: 'rejectExam', summary: 'Send a term exam back to the teacher with a reason', tags, roles: PERMISSIONS['cbt:approve'], request: { params: idParams, body: rejectBody }, success: done(examView, 'Rejected'), errors: ['NOT_FOUND', 'CONFLICT'] });
+-  registry.register({ method: 'post', path: '/cbt/exams/{id}/release-results', operationId: 'releaseExamResults', summary: 'After the window closes: make results visible and copy scores into the score grid if a component is chosen', tags, roles: manage, request: { params: idParams }, success: done(z.object({ released: z.boolean(), alreadyReleased: z.boolean(), fed: num, skipped: num }), 'Released'), errors: ['NOT_FOUND', 'CONFLICT'] });
++  registry.register({ method: 'post', path: '/cbt/exams/{id}/release-results', operationId: 'releaseExamResults', summary: 'After the window closes: make results visible and fill in any exam scores the score sheet is still missing. Scores are normally recorded as each student finishes. A term exam fills the class\'s exam component, a class test needs scoreComponent in its settings', tags, roles: manage, request: { params: idParams }, success: done(z.object({ released: z.boolean(), alreadyReleased: z.boolean(), fed: num, skipped: num, adjusted: num.describe('Scores a teacher typed or changed, which are left alone'), component: z.string().nullable().describe('The score component the exam fills. Null when none is set') }), 'Released'), errors: ['NOT_FOUND', 'CONFLICT'] });
+   registry.register({ method: 'get', path: '/cbt/exams/{id}/analytics', operationId: 'getExamAnalytics', summary: 'Average, pass rate, distribution, hardest questions and who has not taken it', tags, roles: PERMISSIONS['cbt:analytics'], request: { params: idParams }, success: done(z.object({ examId: z.string(), title: z.string(), final: z.boolean(), enrolled: num, submitted: num, inProgress: num, notStarted: num, averageScore: z.number().nullable(), averagePercent: z.number().nullable(), highestPercent: z.number().nullable(), lowestPercent: z.number().nullable(), passMarkPercent: num, passRate: z.number().nullable(), distribution: z.array(z.object({ from: z.number(), to: z.number(), count: num })), hardestQuestions: z.array(z.record(z.string(), z.unknown())), questions: z.array(z.record(z.string(), z.unknown())), notTaken: z.array(z.object({ studentId: z.string(), name: z.string(), admissionNo: z.string() })) }), 'Analytics'), errors: ['NOT_FOUND'] });
+   registry.register({ method: 'get', path: '/cbt/exams/{id}/attempts', operationId: 'listExamAttempts', summary: 'Live monitoring: who started, progress and who has finished', tags, roles: PERMISSIONS['cbt:analytics'], request: { params: idParams, query: attemptsListSchemas.query }, success: page(z.object({ attemptId: z.string(), studentId: z.string(), studentName: z.string(), admissionNo: z.string(), status: z.enum(['IN_PROGRESS', 'SUBMITTED']), startedAt: iso, endsAt: iso, submittedAt: iso.nullable(), autoSubmitted: z.boolean(), answered: num, questions: num, score: z.number().nullable(), maxScore: z.number() })), errors: ['NOT_FOUND'] });
+ 
+diff --git a/src/modules/cbt/exam.service.ts b/src/modules/cbt/exam.service.ts
+index 3c703ef..cae0270 100644
+--- a/src/modules/cbt/exam.service.ts
++++ b/src/modules/cbt/exam.service.ts
+@@ -9,6 +9,7 @@ import type { structureRepository } from '../academics/structure.repository';
+ import { recordSafely, type AuditPort } from '../audit/audit.port';
+ import type { NotificationService } from '../notifications/notification.service';
+ import { planWrites, scoreKey, teacherCanEdit, type PlanEntry } from '../results/scores.plan';
++import { typeOf } from '../settings/assessment';
+ import { writeScores } from '../results/scores.service';
+ import type { scoreRepository } from '../results/score.repository';
+ import type { AssessmentService } from '../assessment/assessment.service';
+@@ -34,10 +35,10 @@ export interface ExamServiceDeps {
+   questions: Pick<typeof questionRepository, 'forExamWithKey' | 'removeForExam' | 'distinctMarks'>;
+   /** Removes an exam's pictures from the image store when the exam is deleted. */
+   pictures?: { purgeExam(examId: string): Promise<void> };
+-  attempts: Pick<typeof attemptRepository, 'allForExam' | 'countForExam'>;
++  attempts: Pick<typeof attemptRepository, 'allForExam' | 'countForExam' | 'findById'>;
+   /** Is a retake still waiting or unused? Results cannot be released while one is. */
+   hasOpenRetakes?: (examId: string) => Promise<boolean>;
+-  enrolments: Pick<typeof enrolmentRepository, 'studentIdsInArms'>;
++  enrolments: Pick<typeof enrolmentRepository, 'studentIdsInArms' | 'forStudents'>;
+   sessions: Pick<typeof sessionRepository, 'findCurrentSession' | 'findTermByDate'>;
+   structure: Pick<typeof structureRepository, 'subjectsByIds' | 'armsByIds' | 'classesByIds'>;
+   assignments: Pick<typeof assignmentRepository, 'holds'>;
+@@ -157,40 +158,104 @@ export function createExamService(deps: ExamServiceDeps) {
+     });
+   }
+ 
+-  /** Copies each student's score, scaled to the component's maximum, into the score grid as a draft. Never touches submitted or locked scores. */
+-  async function feedScores(exam: ExamRecord, actorId: string): Promise<{ fed: number; skipped: number }> {
+-    const key = exam.settings.scoreComponent;
+-    if (!key || exam.maxScore <= 0) return { fed: 0, skipped: 0 };
+-    const submitted = (await attempts.allForExam(exam.id)).filter((a) => a.graded && a.score !== null);
+-    let fed = 0;
++  /** The score component an exam fills: the one the teacher chose, or for a term exam the class's single exam component. A class test needs a choice. */
++  async function componentOf(exam: ExamRecord): Promise<string | null> {
++    if (exam.settings.scoreComponent) return exam.settings.scoreComponent;
++    if (exam.type !== 'TERM_EXAM') return null;
++    const keys = new Set<string>();
++    for (const armId of exam.classArmIds) {
++      const examParts = (await assessment.forArmTerm(armId, exam.termId)).components.filter((c) => typeOf(c) === 'EXAM');
++      if (examParts.length !== 1 || !examParts[0]) return null;
++      keys.add(examParts[0].key);
++    }
++    return keys.size === 1 ? ([...keys][0] ?? null) : null;
++  }
++
++  interface Finished { studentId: string; score: number; maxScore: number }
++  interface Fed { fed: number; skipped: number; adjusted: number }
++
++  /**
++   * Puts finished students' scores into one class's score sheet, scaled to the component's maximum, as drafts.
++   * Never touches a sheet the teacher has submitted or that is locked. A value a teacher typed, or changed after an exam filled it, stays as it is.
++   */
++  async function feedArm(exam: ExamRecord, key: string, armId: string, finished: Finished[], actorId: string): Promise<Fed> {
++    const config = await assessment.forArmTerm(armId, exam.termId);
++    const component = config.components.find((c) => c.key === key);
++    if (!component) return { fed: 0, skipped: 0, adjusted: 0 };
++    const enrolled = new Set(await enrolments.studentIdsInArms([armId], exam.sessionId));
++    const docs = await scores.forGrid(armId, exam.subjectId, exam.termId);
++    const existing = new Map(docs.map((d) => [scoreKey(d.studentId, d.subjectId), d]));
++
+     let skipped = 0;
++    let adjusted = 0;
++    const entries: PlanEntry[] = [];
++    const scaledOf = new Map<string, number>();
++    for (const f of finished) {
++      if (!enrolled.has(f.studentId)) continue;
++      const doc = existing.get(scoreKey(f.studentId, exam.subjectId));
++      if (f.maxScore <= 0 || teacherCanEdit(doc) !== 'OK') { skipped += 1; continue; }
++      const current = doc?.components[key] ?? null;
++      const before = doc?.autoFed[key];
++      // Filled by an exam and untouched since: safe to update. Anything else was put there by a person.
++      if (before ? current !== before.value : current !== null) { adjusted += 1; continue; }
++      const scaled = Math.min(component.max, Math.round((f.score / f.maxScore) * component.max * 10) / 10);
++      if (before && current === scaled) continue;
++      entries.push({ studentId: f.studentId, subjectId: exam.subjectId, components: { [key]: scaled } });
++      scaledOf.set(f.studentId, scaled);
++    }
++    if (entries.length === 0) return { fed: 0, skipped, adjusted };
+ 
+-    for (const armId of exam.classArmIds) {
+-      const config = await assessment.forArmTerm(armId, exam.termId);
+-      const component = config.components.find((c) => c.key === key);
+-      if (!component) continue;
+-      const enrolled = new Set(await enrolments.studentIdsInArms([armId], exam.sessionId));
+-      const docs = await scores.forGrid(armId, exam.subjectId, exam.termId);
+-      const existing = new Map(docs.map((d) => [scoreKey(d.studentId, d.subjectId), d]));
+-
+-      const entries: PlanEntry[] = [];
+-      for (const a of submitted) {
+-        if (!enrolled.has(a.studentId) || a.score === null) continue;
+-        if (teacherCanEdit(existing.get(scoreKey(a.studentId, exam.subjectId))) !== 'OK') { skipped += 1; continue; }
+-        if (a.maxScore <= 0) { skipped += 1; continue; }
+-        const scaled = Math.min(component.max, Math.round((a.score / a.maxScore) * component.max * 10) / 10);
+-        entries.push({ studentId: a.studentId, subjectId: exam.subjectId, components: { [key]: scaled } });
+-      }
+-      if (entries.length === 0) continue;
++    const plan = planWrites({ armId, termId: exam.termId, entries, existing, enrolled, config, canEdit: teacherCanEdit });
++    const writes = plan.writes.map((w) => ({
++      ...w,
++      autoFed: { ...(existing.get(scoreKey(w.studentId, w.subjectId))?.autoFed ?? {}), [key]: { examId: exam.id, value: scaledOf.get(w.studentId) ?? 0 } },
++    }));
++    await writeScores(scores, writes, actorId);
++    return { fed: writes.length, skipped, adjusted };
++  }
+ 
+-      const plan = planWrites({ armId, termId: exam.termId, entries, existing, enrolled, config, canEdit: teacherCanEdit });
+-      await writeScores(scores, plan.writes, actorId);
+-      fed += plan.writes.length;
++  /** Everyone who has finished, for the release step. It fills in anything the per-student step missed. */
++  async function feedScores(exam: ExamRecord, actorId: string): Promise<Fed & { component: string | null }> {
++    const key = await componentOf(exam);
++    const total: Fed = { fed: 0, skipped: 0, adjusted: 0 };
++    if (!key || exam.maxScore <= 0) return { ...total, component: key };
++    const finished = (await attempts.allForExam(exam.id)).flatMap((a) => (a.graded && a.score !== null ? [{ studentId: a.studentId, score: a.score, maxScore: a.maxScore }] : []));
++    for (const armId of exam.classArmIds) {
++      const result = await feedArm(exam, key, armId, finished, actorId);
++      total.fed += result.fed;
++      total.skipped += result.skipped;
++      total.adjusted += result.adjusted;
+     }
+-    return { fed, skipped };
++    return { ...total, component: key };
+   }
+ 
+   return {
++    /**
++     * Called as soon as a student's attempt has been graded: their score goes into the score sheet at once, so the total and grade
++     * are worked out there with the other components. Quiet when the exam has no component to fill, or the student is not in its classes.
++     */
++    async recordAttempt(attemptId: string): Promise<void> {
++      const attempt = await attempts.findById(attemptId);
++      if (!attempt || !attempt.graded || attempt.score === null || attempt.status !== 'SUBMITTED') return;
++      const exam = await exams.findById(attempt.examId);
++      if (!exam || exam.status !== EXAM_STATUS.PUBLISHED) return;
++      const key = await componentOf(exam);
++      if (!key) return;
++      const armId = (await enrolments.forStudents([attempt.studentId], exam.sessionId)).get(attempt.studentId)?.classArmId;
++      if (!armId || !exam.classArmIds.includes(armId)) return;
++
++      const finished = [{ studentId: attempt.studentId, score: attempt.score, maxScore: attempt.maxScore }];
++      // Another save to the same row at the same moment can win once. Try again, and the release step covers anything still missed.
++      for (let tries = 0; tries < 3; tries += 1) {
++        try {
++          await feedArm(exam, key, armId, finished, exam.teacherId);
++          return;
++        } catch (err) {
++          if (!(err instanceof AppError && err.code === 'CONFLICT') || tries === 2) throw err;
++        }
++      }
++    },
++
+     async create(actor: Actor, input: ExamInput, ctx: Context) {
+       const fields = await validate(actor, { ...input, settings: { ...DEFAULT_SETTINGS, ...input.settings } });
+       const created = await exams.create(fields);
+@@ -314,7 +379,7 @@ export function createExamService(deps: ExamServiceDeps) {
+     async releaseResults(actor: Actor, id: string, ctx: Context) {
+       const exam = await owned(actor, id);
+       if (exam.status !== EXAM_STATUS.PUBLISHED) throw new AppError('CONFLICT', { message: 'This exam is not published' });
+-      if (exam.resultsReleased) return { released: true, alreadyReleased: true, fed: 0, skipped: 0 };
++      if (exam.resultsReleased) return { released: true, alreadyReleased: true, fed: 0, skipped: 0, adjusted: 0, component: null };
+       if (exam.windowEnd > new Date()) throw new AppError('CONFLICT', { message: 'Results can be released once the exam window has closed' });
+       // A paused exam's clocks are stopped, so its attempts must not be closed or its results released.
+       if (exam.pausedAt) throw new AppError('CONFLICT', { message: 'This exam is paused. Resume it first' });
+@@ -327,15 +392,15 @@ export function createExamService(deps: ExamServiceDeps) {
+         throw new AppError('CONFLICT', { message: 'Some students are still sitting this exam. Release the results when they have finished' });
+       }
+       const released = await exams.markReleased(id, new Date());
+-      if (!released) return { released: true, alreadyReleased: true, fed: 0, skipped: 0 };
++      if (!released) return { released: true, alreadyReleased: true, fed: 0, skipped: 0, adjusted: 0, component: null };
+ 
+-      const { fed, skipped } = await feedScores(released, actor.id);
++      const { fed, skipped, adjusted, component } = await feedScores(released, actor.id);
+       await notifier.notify({
+         userIds: await studentsOf(released), type: 'EXAM_RESULTS', title: 'Exam results released',
+         body: `Your result for "${released.title}" is available.`, data: { examId: id }, email: false,
+       });
+-      await log('EXAM_RESULTS_RELEASED', actor, ctx, id, { fed, skipped, component: released.settings.scoreComponent });
+-      return { released: true, alreadyReleased: false, fed, skipped };
++      await log('EXAM_RESULTS_RELEASED', actor, ctx, id, { fed, skipped, adjusted, component });
++      return { released: true, alreadyReleased: false, fed, skipped, adjusted, component };
+     },
+   };
+ }
+diff --git a/src/modules/results/results.schema.ts b/src/modules/results/results.schema.ts
+index edeb23b..d5287be 100644
+--- a/src/modules/results/results.schema.ts
++++ b/src/modules/results/results.schema.ts
+@@ -107,7 +107,7 @@ export function registerResultsOperations(registry: OpenApiRegistry): void {
+   const done = (data: z.ZodType, description = 'Done') => ({ status: 200, description, data });
+   const num = z.number().int();
+ 
+-  registry.register({ method: 'get', path: '/scores/grid', operationId: 'getScoreGrid', summary: 'The score grid for one class, subject and term, with each student\'s CA task average', tags, roles: teacher, request: { query: gridQuery }, success: done(z.object({ classArm: z.object({ id: z.string(), name: z.string() }), term: z.object({ id: z.string(), name: z.string() }), subject: z.object({ id: z.string(), name: z.string(), code: z.string() }), components: z.array(componentDef), version: num.nullable(), caTotal: z.number().nullable(), examTotal: z.number().nullable(), caTaskCount: num, rows: z.array(z.object({ studentId: z.string(), studentName: z.string(), admissionNo: z.string(), components: z.record(z.string(), z.number().nullable()), caSubtotal: z.number(), examScore: z.number(), total: z.number(), complete: z.boolean(), grade: z.string().nullable(), taskAverage: z.number().nullable(), tasksGraded: num, status: z.string().nullable(), editable: z.boolean() })) }), 'The grid'), errors: ['NOT_FOUND'] });
++  registry.register({ method: 'get', path: '/scores/grid', operationId: 'getScoreGrid', summary: 'The score grid for one class, subject and term, with each student\'s CA task average', tags, roles: teacher, request: { query: gridQuery }, success: done(z.object({ classArm: z.object({ id: z.string(), name: z.string() }), term: z.object({ id: z.string(), name: z.string() }), subject: z.object({ id: z.string(), name: z.string(), code: z.string() }), components: z.array(componentDef), version: num.nullable(), caTotal: z.number().nullable(), examTotal: z.number().nullable(), caTaskCount: num, rows: z.array(z.object({ studentId: z.string(), studentName: z.string(), admissionNo: z.string(), components: z.record(z.string(), z.number().nullable()), caSubtotal: z.number(), examScore: z.number(), total: z.number(), complete: z.boolean(), grade: z.string().nullable(), autoFilled: z.array(z.string()).describe('Components still holding the score an exam filled in automatically'), taskAverage: z.number().nullable(), tasksGraded: num, status: z.string().nullable(), editable: z.boolean() })) }), 'The grid'), errors: ['NOT_FOUND'] });
+   registry.register({ method: 'put', path: '/scores/grid', operationId: 'saveScoreGrid', summary: 'Save scores. Leave a component out to keep it, send null to clear it. Locked results return RESULT_LOCKED', tags, roles: teacher, request: { body: saveGridBody }, success: done(z.object({ saved: num }), 'Saved'), errors: ['NOT_FOUND', 'CONFLICT', 'RESULT_LOCKED'] });
+   registry.register({ method: 'post', path: '/scores/import', operationId: 'importScores', summary: 'Upload a CSV (field "file") with admissionNo and score columns. Returns a preview and every problem; saves nothing', tags, roles: teacher, request: { query: gridQuery }, upload: true, success: done(z.object({ rowCount: num, validCount: num, errors: z.array(z.object({ row: num, field: z.string(), issue: z.string() })), truncated: z.boolean(), preview: z.array(z.object({ admissionNo: z.string(), studentName: z.string(), components: z.record(z.string(), z.number().nullable()), total: z.number(), grade: z.string().nullable() })), importToken: z.string().nullable() }), 'Validation report'), errors: ['IMPORT_INVALID', 'NOT_FOUND'] });
+   registry.register({ method: 'post', path: '/scores/import/confirm', operationId: 'confirmScoreImport', summary: 'Save a clean import', tags, roles: teacher, request: { body: confirmBody }, success: done(z.object({ saved: num }), 'Saved'), errors: ['IMPORT_TOKEN_EXPIRED', 'CONFLICT', 'RESULT_LOCKED'] });
+diff --git a/src/modules/results/score.repository.ts b/src/modules/results/score.repository.ts
+index 1ef03c6..9b7edee 100644
+--- a/src/modules/results/score.repository.ts
++++ b/src/modules/results/score.repository.ts
+@@ -13,6 +13,8 @@ interface ScoreDocument {
+   total: number;
+   /** The assessment version the score was entered under. Scores from before versions existed have none and belong to version 1. */
+   configVersionId?: Types.ObjectId | null;
++  /** Components filled in automatically from an exam. A value that no longer matches was changed by a teacher. */
++  autoFed?: Record<string, AutoFed> | null;
+   grade: string | null; // stamped at publish
+   remark: string | null;
+   status: ScoreStatus;
+@@ -22,6 +24,7 @@ interface ScoreDocument {
+   createdAt: Date;
+   updatedAt: Date;
+ }
++export interface AutoFed { examId: string; value: number }
+ type Row = ScoreDocument & { _id: Types.ObjectId };
+ 
+ const oid = (ref: string) => ({ type: mongoose.Schema.Types.ObjectId, ref, required: true });
+@@ -31,6 +34,7 @@ const schema = new mongoose.Schema<ScoreDocument>(
+     components: { type: mongoose.Schema.Types.Mixed, default: {} },
+     total: { type: Number, default: 0 },
+     configVersionId: { type: mongoose.Schema.Types.ObjectId, default: null },
++    autoFed: { type: mongoose.Schema.Types.Mixed, default: null },
+     grade: { type: String, default: null },
+     remark: { type: String, default: null },
+     status: { type: String, enum: Object.values(SCORE_STATUS), default: SCORE_STATUS.DRAFT },
+@@ -51,12 +55,16 @@ export interface ScoreRecord {
+   id: string; studentId: string; classArmId: string; subjectId: string; termId: string;
+   components: Components; total: number; grade: string | null; remark: string | null;
+   status: ScoreStatus; locked: boolean; rev: number; configVersionId: string | null;
++  /** Component key to what an exam filled in. See ScoreDocument. */
++  autoFed: Record<string, AutoFed>;
+ }
+ export interface ScoreWrite {
+   studentId: string; classArmId: string; subjectId: string; termId: string;
+   components: Components; total: number;
+   /** The version the scores are graded under. Set on every write, so a term never mixes structures. */
+   configVersionId?: string | undefined;
++  /** Set when an exam filled in a component, so a later change by a teacher can be told apart from it. */
++  autoFed?: Record<string, AutoFed> | undefined;
+   /** What the writer saw. The write only applies if nobody changed it since. */
+   expect: { rev: number; status: ScoreStatus; locked: boolean };
+ }
+@@ -67,6 +75,7 @@ const toRecord = (r: Row): ScoreRecord => ({
+   subjectId: r.subjectId.toString(), termId: r.termId.toString(), components: r.components ?? {},
+   total: r.total, grade: r.grade ?? null, remark: r.remark ?? null, status: r.status, locked: r.locked, rev: r.rev,
+   configVersionId: r.configVersionId?.toString() ?? null,
++  autoFed: r.autoFed ?? {},
+ });
+ 
+ const forGrid = async (classArmId: string, subjectId: string, termId: string): Promise<ScoreRecord[]> =>
+@@ -104,7 +113,7 @@ async function saveMany(writes: ScoreWrite[], editedBy: string): Promise<void> {
+     writes.map((w) => ({
+       updateOne: {
+         filter: { studentId: w.studentId, subjectId: w.subjectId, termId: w.termId, rev: w.expect.rev, status: w.expect.status, locked: w.expect.locked },
+-        update: { $set: { classArmId: w.classArmId, components: w.components, total: w.total, editedBy, ...(w.configVersionId ? { configVersionId: w.configVersionId } : {}) }, $inc: { rev: 1 } },
++        update: { $set: { classArmId: w.classArmId, components: w.components, total: w.total, editedBy, ...(w.configVersionId ? { configVersionId: w.configVersionId } : {}), ...(w.autoFed ? { autoFed: w.autoFed } : {}) }, $inc: { rev: 1 } },
+         upsert: true,
+       },
+     })),
+diff --git a/src/modules/results/scores.service.ts b/src/modules/results/scores.service.ts
+index cb42455..194ed2a 100644
+--- a/src/modules/results/scores.service.ts
++++ b/src/modules/results/scores.service.ts
+@@ -78,6 +78,8 @@ export function createScoresService(deps: ScoresServiceDeps) {
+             components, caSubtotal, examScore, total, complete, grade: complete ? gradeFor(total, config.bands).grade : null,
+             taskAverage: taskInfo?.average ?? null, tasksGraded: taskInfo?.graded ?? 0,
+             status: doc?.status ?? null, editable: teacherCanEdit(doc) === 'OK',
++            // Components still holding the value an exam put there. Once a teacher changes one, it is no longer listed.
++            autoFilled: Object.entries(doc?.autoFed ?? {}).filter(([key, fed]) => doc?.components[key] === fed.value).map(([key]) => key),
+           };
+         })
+         .sort((a, b) => a.studentName.localeCompare(b.studentName));
+diff --git a/tests/unit/examScoreSheet.test.ts b/tests/unit/examScoreSheet.test.ts
+new file mode 100644
+index 0000000..9fd8aec
+--- /dev/null
++++ b/tests/unit/examScoreSheet.test.ts
+@@ -0,0 +1,117 @@
++import { describe, expect, it } from 'vitest';
++import { createExamService } from '../../src/modules/cbt/exam.service';
++
++const config = {
++  components: [
++    { key: 'CA1', name: 'First CA', max: 20, type: 'CA', order: 1, enabled: true },
++    { key: 'CA2', name: 'Second CA', max: 20, type: 'CA', order: 2, enabled: true },
++    { key: 'EXAM', name: 'Exam', max: 60, type: 'EXAM', order: 3, enabled: true },
++  ],
++  bands: [{ grade: 'A', min: 70, remark: 'Excellent' }, { grade: 'F', min: 0, remark: 'Fail' }],
++  versionId: 'v1', version: 1,
++};
++
++interface Doc { id: string; studentId: string; classArmId: string; subjectId: string; termId: string; components: Record<string, number | null>; total: number; grade: null; remark: null; status: string; locked: boolean; rev: number; configVersionId: string | null; autoFed: Record<string, { examId: string; value: number }> }
++
++function setup(opts: { type?: 'TERM_EXAM' | 'CLASS_TEST'; scoreComponent?: string | null; docs?: Partial<Doc>[]; score?: number; maxScore?: number; inArm?: boolean } = {}) {
++  const exam = {
++    id: 'exam1', title: 'Exam', status: 'PUBLISHED', type: opts.type ?? 'TERM_EXAM', teacherId: 'teacher1', subjectId: 'sub1', termId: 'term1', sessionId: 'sess1',
++    classArmId: ['arm1'], classArmIds: ['arm1'], maxScore: 40, settings: { scoreComponent: opts.scoreComponent ?? null },
++  };
++  const docs: Doc[] = (opts.docs ?? []).map((d, i) => ({
++    id: `d${i}`, studentId: 's1', classArmId: 'arm1', subjectId: 'sub1', termId: 'term1', components: {}, total: 0, grade: null, remark: null,
++    status: 'DRAFT', locked: false, rev: 1, configVersionId: 'v1', autoFed: {}, ...d,
++  }));
++  const writes: { studentId: string; components: Record<string, number | null>; total: number; autoFed?: Record<string, { examId: string; value: number }> }[] = [];
++  const attempt = { id: 'att1', examId: 'exam1', studentId: 's1', status: 'SUBMITTED', graded: true, score: opts.score ?? 30, maxScore: opts.maxScore ?? 40 };
++
++  const service = createExamService({
++    exams: { findById: async () => exam } as never,
++    attempts: { findById: async () => attempt, allForExam: async () => [attempt], countForExam: async () => 1 } as never,
++    enrolments: { studentIdsInArms: async () => ['s1'], forStudents: async () => new Map(opts.inArm === false ? [] : [['s1', { classArmId: 'arm1' }]]) } as never,
++    assessment: { forArmTerm: async () => config } as never,
++    scores: {
++      forGrid: async () => docs,
++      saveMany: async (w: typeof writes) => {
++        for (const row of w) {
++          writes.push(row);
++          const doc = docs.find((d) => d.studentId === row.studentId);
++          if (doc) { doc.components = row.components; doc.total = row.total; if (row.autoFed) doc.autoFed = row.autoFed; }
++          else docs.push({ id: 'new', studentId: row.studentId, classArmId: 'arm1', subjectId: 'sub1', termId: 'term1', components: row.components, total: row.total, grade: null, remark: null, status: 'DRAFT', locked: false, rev: 1, configVersionId: 'v1', autoFed: row.autoFed ?? {} });
++        }
++      },
++    } as never,
++    questions: {} as never, sessions: {} as never, structure: {} as never, assignments: {} as never, staff: {} as never, users: {} as never,
++    notifier: { notify: async () => undefined } as never, paper: {} as never, finalizeOverdueFor: async () => 0, audit: { record: async () => undefined } as never,
++  });
++  return { service, writes, docs };
++}
++
++describe('exam score goes to the score sheet when a student finishes', () => {
++  it('scales a term exam score into the exam component: 30 out of 40 is 45 out of 60', async () => {
++    const { service, writes } = setup();
++    await service.recordAttempt('att1');
++    expect(writes).toHaveLength(1);
++    expect(writes[0]?.components.EXAM).toBe(45);
++    expect(writes[0]?.autoFed).toEqual({ EXAM: { examId: 'exam1', value: 45 } });
++  });
++
++  it('adds the exam to the continuous assessment already entered, so the total is worked out together', async () => {
++    const { service, writes } = setup({ docs: [{ components: { CA1: 15, CA2: 18, EXAM: null }, total: 33 }] });
++    await service.recordAttempt('att1');
++    expect(writes[0]?.components).toMatchObject({ CA1: 15, CA2: 18, EXAM: 45 });
++    expect(writes[0]?.total).toBe(78);
++  });
++
++  it('does nothing for a class test with no component chosen, and fills the chosen one when there is', async () => {
++    const none = setup({ type: 'CLASS_TEST' });
++    await none.service.recordAttempt('att1');
++    expect(none.writes).toHaveLength(0);
++
++    const chosen = setup({ type: 'CLASS_TEST', scoreComponent: 'CA1' });
++    await chosen.service.recordAttempt('att1');
++    expect(chosen.writes[0]?.components.CA1).toBe(15);
++  });
++
++  it('records nothing for a student who is not in the exam classes', async () => {
++    const { service, writes } = setup({ inArm: false });
++    await service.recordAttempt('att1');
++    expect(writes).toHaveLength(0);
++  });
++});
++
++describe('a teacher can adjust the mark', () => {
++  it('leaves a value the teacher changed after the exam filled it', async () => {
++    const { service, writes } = setup({ docs: [{ components: { EXAM: 50 }, autoFed: { EXAM: { examId: 'exam1', value: 45 } } }] });
++    await service.recordAttempt('att1');
++    expect(writes).toHaveLength(0);
++  });
++
++  it('leaves a value the teacher cleared, and one the teacher typed before the exam finished', async () => {
++    const cleared = setup({ docs: [{ components: { EXAM: null }, autoFed: { EXAM: { examId: 'exam1', value: 45 } } }] });
++    await cleared.service.recordAttempt('att1');
++    expect(cleared.writes).toHaveLength(0);
++
++    const typed = setup({ docs: [{ components: { EXAM: 40 } }] });
++    await typed.service.recordAttempt('att1');
++    expect(typed.writes).toHaveLength(0);
++  });
++
++  it('updates a value an exam filled and nobody touched, as a retake would', async () => {
++    const { service, writes } = setup({ score: 40, docs: [{ components: { EXAM: 45 }, autoFed: { EXAM: { examId: 'exam1', value: 45 } } }] });
++    await service.recordAttempt('att1');
++    expect(writes[0]?.components.EXAM).toBe(60);
++  });
++
++  it('does not write again when nothing changed', async () => {
++    const { service, writes } = setup({ docs: [{ components: { EXAM: 45 }, autoFed: { EXAM: { examId: 'exam1', value: 45 } } }] });
++    await service.recordAttempt('att1');
++    expect(writes).toHaveLength(0);
++  });
++
++  it('never changes a sheet the teacher has submitted', async () => {
++    const { service, writes } = setup({ docs: [{ status: 'SUBMITTED', components: { CA1: 10, CA2: 10, EXAM: null } }] });
++    await service.recordAttempt('att1');
++    expect(writes).toHaveLength(0);
++  });
++});
+-- 
+2.43.0
+

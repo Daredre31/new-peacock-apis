@@ -3,7 +3,7 @@ import type { enrolmentRepository } from '../academics/enrolment.repository';
 import type { attendanceRepository } from '../attendance/attendance.repository';
 import { recordSafely, type AuditPort } from '../audit/audit.port';
 import type { NotificationService } from '../notifications/notification.service';
-import { gradeFor, type AssessmentConfig } from '../settings/assessment';
+import { gradeFor } from '../settings/assessment';
 import type { linkRepository } from '../users/link.repository';
 import type { reportCardRepository } from './reportCard.repository';
 import { attendanceSummaryOf, termDates, type ResultsContext } from './results.context';
@@ -17,7 +17,6 @@ interface Context { ip: string; requestId: string }
 export interface ResultsServiceDeps {
   ctx: ResultsContext;
   scores: typeof scoreRepository;
-  settings: { getAssessment(): Promise<AssessmentConfig> };
   reportCards: Pick<typeof reportCardRepository, 'snapshotAttendance'>;
   attendance: Pick<typeof attendanceRepository, 'summaryForMany'>;
   enrolments: Pick<typeof enrolmentRepository, 'studentIdsInArms'>;
@@ -29,7 +28,7 @@ export interface ResultsServiceDeps {
 const stageLabel = (minRank: number): string => (minRank < 0 ? 'NOT_STARTED' : (['DRAFT', 'SUBMITTED', 'MODERATED', 'PUBLISHED'] as const)[minRank] ?? 'DRAFT');
 
 export function createResultsService(deps: ResultsServiceDeps) {
-  const { ctx, scores, settings, reportCards, attendance, links, notifier, audit } = deps;
+  const { ctx, scores, reportCards, attendance, links, notifier, audit } = deps;
 
   const log = (action: string, actor: Actor, c: Context, armId: string, metadata: Record<string, unknown>) =>
     recordSafely(audit, { action, actorId: actor.id, entityType: 'results', entityId: armId, ip: c.ip, requestId: c.requestId, metadata });
@@ -82,7 +81,7 @@ export function createResultsService(deps: ResultsServiceDeps) {
 
       let adjusted = 0;
       if (input.adjustments && input.adjustments.length > 0) {
-        const [config, docs, base] = await Promise.all([settings.getAssessment(), scores.forArmTerm(armId, termId), ctx.armTerm(armId, termId)]);
+        const [config, docs, base] = await Promise.all([ctx.configFor(armId, termId), scores.forArmTerm(armId, termId), ctx.armTerm(armId, termId)]);
         const plan = planWrites({
           armId, termId, entries: input.adjustments, existing: new Map(docs.map((d) => [scoreKey(d.studentId, d.subjectId), d])),
           enrolled: new Set(base.studentIds), config, canEdit: adminCanEdit,
@@ -103,7 +102,7 @@ export function createResultsService(deps: ResultsServiceDeps) {
       if (before.allPublished) return { published: 0, alreadyPublished: true };
       await requireReady(armId, termId, 2, 'moderated');
 
-      const config = await settings.getAssessment();
+      const config = await ctx.configFor(armId, termId);
       const docs = (await scores.forArmTerm(armId, termId)).filter((d) => d.status === SCORE_STATUS.MODERATED);
       const applied = await scores.stampMany(
         docs.map((d) => ({ id: d.id, rev: d.rev, ...gradeFor(d.total, config.bands) })),
@@ -130,7 +129,7 @@ export function createResultsService(deps: ResultsServiceDeps) {
       if (published.length === 0) throw new AppError('CONFLICT', { message: 'Nothing is published for this class and term' });
       if (published.every((d) => d.locked)) return { changed: 0 };
 
-      const config = await settings.getAssessment();
+      const config = await ctx.configFor(armId, termId);
       const applied = await scores.stampMany(
         published.map((d) => ({ id: d.id, rev: d.rev, ...gradeFor(d.total, config.bands) })),
         SCORE_STATUS.PUBLISHED, SCORE_STATUS.PUBLISHED, true,

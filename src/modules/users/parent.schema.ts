@@ -56,7 +56,7 @@ export const childrenSchemas = {};
 const parentView = z.object({
   id: z.string(), firstName: z.string(), lastName: z.string(), address: z.string().nullable(),
   email: z.string().nullable(), emailVerified: z.boolean(), phone: z.string().nullable(),
-  status: z.enum(userStatus), mustChangePassword: z.boolean(), lastLoginAt: z.iso.datetime().nullable(), createdAt: z.iso.datetime(),
+  status: z.enum(userStatus), photoUrl: z.string().nullable(), mustChangePassword: z.boolean(), lastLoginAt: z.iso.datetime().nullable(), createdAt: z.iso.datetime(),
 });
 const linkView = z.object({
   id: z.string(), parentId: z.string(), parentName: z.string(), studentId: z.string(), studentName: z.string(),

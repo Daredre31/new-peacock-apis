@@ -30,7 +30,7 @@ export function createScoresImportService(deps: {
   secret: string;
   scoresService: Pick<ScoresService, 'teacherContext' | 'saveGrid'>;
   scores: Pick<typeof scoreRepository, 'forGrid'>;
-  settings: { getAssessment(): Promise<AssessmentConfig> };
+  configFor: (armId: string, termId: string) => Promise<AssessmentConfig>;
   students: Pick<typeof studentRepository, 'userIdsByAdmissionNos' | 'profileMap'>;
 }) {
   const keyOf = (token: string): string => `import:scores:${createHmac('sha256', deps.secret).update(`import:${token}`).digest('hex')}`;
@@ -38,7 +38,7 @@ export function createScoresImportService(deps: {
   return {
     async upload(actor: Actor, q: GridQuery, buffer: Buffer) {
       const base = await deps.scoresService.teacherContext(actor, q);
-      const config = await deps.settings.getAssessment();
+      const config = await deps.configFor(q.classArmId, q.termId);
 
       let text: string;
       try { text = new TextDecoder('utf-8', { fatal: true }).decode(buffer); }

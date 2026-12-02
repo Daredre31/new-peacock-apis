@@ -1,5 +1,5 @@
 import { AppError, type ErrorDetail } from '../../common/errors/AppError';
-import type { AssessmentConfig } from '../settings/assessment';
+import { isEnabled, type AssessmentConfig } from '../settings/assessment';
 import { totalOf, type Components } from './results.engine';
 import { SCORE_STATUS, type ScoreRecord, type ScoreWrite } from './score.repository';
 
@@ -31,7 +31,7 @@ export function planWrites(args: {
   const seen = new Set<string>();
   const writes: ScoreWrite[] = [];
   const changes: PlanChange[] = [];
-  const max = new Map(args.config.components.map((c) => [c.key, c.max]));
+  const max = new Map(args.config.components.filter(isEnabled).map((c) => [c.key, c.max]));
 
   args.entries.forEach((entry, i) => {
     const key = scoreKey(entry.studentId, entry.subjectId);
@@ -45,7 +45,7 @@ export function planWrites(args: {
     let valid = true;
     for (const [component, value] of provided) {
       const limit = max.get(component);
-      if (limit === undefined) { details.push({ field: `entries.${i}.components.${component}`, issue: 'Unknown score component' }); valid = false; }
+      if (limit === undefined) { details.push({ field: `entries.${i}.components.${component}`, issue: 'Unknown or disabled score component' }); valid = false; }
       else if (value !== null && (value < 0 || value > limit)) { details.push({ field: `entries.${i}.components.${component}`, issue: `Must be between 0 and ${limit}` }); valid = false; }
       else if (value !== null && !oneDecimal(value)) { details.push({ field: `entries.${i}.components.${component}`, issue: 'At most one decimal place' }); valid = false; }
     }
@@ -63,7 +63,7 @@ export function planWrites(args: {
 
     writes.push({
       studentId: entry.studentId, classArmId: args.armId, subjectId: entry.subjectId, termId: args.termId,
-      components: after, total: totalOf(after, args.config).total,
+      components: after, total: totalOf(after, args.config).total, configVersionId: args.config.versionId,
       expect: existing ? { rev: existing.rev, status: existing.status, locked: existing.locked } : { rev: 0, status: SCORE_STATUS.DRAFT, locked: false },
     });
     changes.push({ studentId: entry.studentId, subjectId: entry.subjectId, before, after });

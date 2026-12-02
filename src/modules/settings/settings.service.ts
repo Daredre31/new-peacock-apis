@@ -4,7 +4,8 @@ import type { ImageStore } from '../../integrations/imageStore';
 import { sanitizeText } from '../../common/utils/text';
 import { ROLES, type Role } from '../../config/constants';
 import { recordSafely, type AuditPort } from '../audit/audit.port';
-import { DEFAULT_ASSESSMENT, assessmentIssues, type AssessmentConfig } from './assessment';
+import type { AssessmentService } from '../assessment/assessment.service';
+import type { AssessmentConfig } from './assessment';
 import type { SchoolBranding, SchoolPolicy, SchoolProfile, settingsRepository } from './settings.repository';
 
 export type ProfilePatch = { [K in keyof SchoolProfile]?: SchoolProfile[K] | undefined };
@@ -65,15 +66,15 @@ function mergeProfile(before: SchoolProfile, patch: ProfilePatch): SchoolProfile
 export function createSettingsService(deps: {
   repo: typeof settingsRepository;
   audit: AuditPort;
-  /** True once any score exists, because changing the score components would corrupt totals. */
-  assessmentInUse?: () => Promise<boolean>;
+  /** Where the score components and grade bands live now: versions, so a change never touches results already entered. */
+  assessment: Pick<AssessmentService, 'current' | 'replaceOriginal'>;
   /** Called when the super admin switches the student password-change rule off. Returns how many students were freed. */
   onStudentPasswordChangeOff?: () => Promise<number>;
   /** Where logos, signatures and stamps are kept. Without it, uploading answers SERVICE_UNAVAILABLE. */
   images?: ImageStore;
 }) {
   const { repo, audit } = deps;
-  const getAssessment = async (): Promise<AssessmentConfig> => (await repo.getAssessment()) ?? DEFAULT_ASSESSMENT;
+  const getAssessment = (): Promise<AssessmentConfig> => deps.assessment.current();
   const getBranding = async (): Promise<BrandingView> => {
     const [profile, branding] = await Promise.all([repo.getProfile(), repo.getBranding()]);
     return { ...profile, ...branding };
@@ -118,23 +119,8 @@ export function createSettingsService(deps: {
     },
     getPolicy: (): Promise<SchoolPolicy> => repo.getPolicy(),
 
-    async setAssessment(config: AssessmentConfig, actor: Actor, ctx: Context): Promise<AssessmentConfig> {
-      const issues = assessmentIssues(config);
-      if (issues.length > 0) throw new AppError('VALIDATION_ERROR', { details: issues });
-
-      const before = await getAssessment();
-      const componentsChanged = JSON.stringify(before.components) !== JSON.stringify(config.components);
-      if (componentsChanged && deps.assessmentInUse && (await deps.assessmentInUse())) {
-        throw new AppError('CONFLICT', { message: 'Scores already exist, so the score components cannot change. You can still change the grade bands.' });
-      }
-
-      await repo.saveAssessment(config, actor.id);
-      await recordSafely(audit, {
-        action: 'GRADING_SCALE_CHANGED', actorId: actor.id, entityType: 'settings', entityId: 'assessment',
-        ip: ctx.ip, requestId: ctx.requestId, before: { ...before }, after: { ...config },
-      });
-      return config;
-    },
+    /** Kept for the older grading-scale screen. It edits the original version while it is the only one. */
+    setAssessment: (config: AssessmentConfig, actor: Actor, ctx: Context): Promise<AssessmentConfig> => deps.assessment.replaceOriginal(actor, config, ctx),
 
     /** Everyone gets the school profile. Only the super admin gets the policy flags. */
     async view(role: Role) {

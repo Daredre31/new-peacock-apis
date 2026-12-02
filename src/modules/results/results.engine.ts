@@ -1,4 +1,4 @@
-import type { AssessmentConfig } from '../settings/assessment';
+import { typeOf, type AssessmentConfig } from '../settings/assessment';
 
 export type Components = Record<string, number | null>;
 
@@ -13,6 +13,19 @@ export function totalOf(components: Components, config: AssessmentConfig): { tot
     else complete = false;
   }
   return { total: round1(total), complete };
+}
+
+/** The continuous assessment subtotal and the exam score of one subject, taken from whichever components the structure has. */
+export function splitOf(components: Components, config: AssessmentConfig): { ca: number; exam: number } {
+  let ca = 0;
+  let exam = 0;
+  for (const c of config.components) {
+    const value = components[c.key];
+    if (typeof value !== 'number') continue;
+    if (typeOf(c) === 'EXAM') exam += value;
+    else ca += value;
+  }
+  return { ca: round1(ca), exam: round1(exam) };
 }
 
 /** Competition ranking: equal totals share a position, and the next position skips (1, 2, 2, 4). */

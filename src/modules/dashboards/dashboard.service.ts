@@ -47,7 +47,7 @@ export interface DashboardDeps {
   parents: Pick<typeof parentRepository, 'countActive'>;
   structure: Pick<typeof structureRepository, 'armsByIds' | 'classesByIds' | 'subjectsByIds'>;
   sessions: Pick<typeof sessionRepository, 'findCurrentSession' | 'findCurrentTerm'>;
-  attendance: Pick<typeof attendanceRepository, 'studentSummaryForDate' | 'staffSummaryForDate' | 'armIdsMarkedOn' | 'lowAttendance' | 'summaryForMany'>;
+  attendance: Pick<typeof attendanceRepository, 'studentSummaryForDate' | 'staffSummaryForDate' | 'armIdsMarkedOn' | 'lowAttendance' | 'summaryForMany' | 'findBreakOn'>;
   enrolments: Pick<typeof enrolmentRepository, 'listForSession' | 'forStudents'>;
   requests: Pick<typeof requestRepository, 'list'>;
   exams: Pick<typeof examRepository, 'list' | 'upcomingForTeacher'>;
@@ -96,10 +96,11 @@ export function createDashboardService(deps: DashboardDeps) {
     return cached('dash:v1:stats', STATS_TTL_SECONDS, async () => {
       const today = schoolToday();
       const [session, term, policy] = await Promise.all([sessions.findCurrentSession(), sessions.findCurrentTerm(), settings.getPolicy()]);
-      const [studentCount, staffCounts, parentCount, studentsToday, staffToday, markedIds, enrolled] = await Promise.all([
+      const [studentCount, staffCounts, parentCount, studentsToday, staffToday, markedIds, enrolled, breakToday] = await Promise.all([
         students.countActive(), staff.countActiveByType(), parents.countActive(),
         attendance.studentSummaryForDate(today), attendance.staffSummaryForDate(today), attendance.armIdsMarkedOn(today),
         session ? enrolments.listForSession(session.id, undefined, 20_000) : Promise.resolve([]),
+        attendance.findBreakOn(today),
       ]);
 
       const staffTotal = staffCounts.ADMIN + staffCounts.TEACHER;
@@ -109,7 +110,8 @@ export function createDashboardService(deps: DashboardDeps) {
       // Classes with students, and which of them have been marked today.
       const withStudents = [...new Set(enrolled.map((e) => e.classArmId))];
       const markedSet = new Set(markedIds);
-      const unmarked = isWeekday(today) ? withStudents.filter((id) => !markedSet.has(id)) : [];
+      // No class is "unmarked" on a public holiday or other break.
+      const unmarked = isWeekday(today) && !breakToday ? withStudents.filter((id) => !markedSet.has(id)) : [];
       const unmarkedLabels = await armLabels(unmarked.slice(0, 20));
 
       const low = term && today >= termDates(term).from
@@ -119,6 +121,7 @@ export function createDashboardService(deps: DashboardDeps) {
 
       return {
         date: today,
+        breakToday: breakToday ? { name: breakToday.name, type: breakToday.type } : null,
         term: term ? { id: term.id, name: term.name } : null,
         counts: { students: studentCount, teachers: staffCounts.TEACHER, admins: staffCounts.ADMIN, staff: staffTotal, parents: parentCount },
         staffToday: {

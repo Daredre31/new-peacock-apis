@@ -10,7 +10,7 @@ import type { AuthModule } from '../auth/auth.module';
 import type { KeyValueStore } from '../auth/keyValueStore';
 import type { NotificationService } from '../notifications/notification.service';
 import { scoreRepository } from '../results/score.repository';
-import type { SettingsService } from '../settings/settings.service';
+import type { AssessmentService } from '../assessment/assessment.service';
 import { linkRepository } from '../users/link.repository';
 import { staffRepository } from '../users/staff.repository';
 import { studentRepository } from '../users/student.repository';
@@ -36,7 +36,7 @@ import { createRetakeService } from './retake.service';
 
 export function createCbtModule(deps: {
   audit: AuditService; auth: AuthModule; scope: ScopeService; notifier: NotificationService;
-  settings: SettingsService; store: KeyValueStore; jobs: ExamJobs; images: ImageStore;
+  assessment: AssessmentService; store: KeyValueStore; jobs: ExamJobs; images: ImageStore;
 }) {
   const paper = createPaperCache({ store: deps.store, questions: questionRepository });
   const pictures = createQuestionImageService({ images: deps.images, library: questionImageRepository, questions: questionRepository, exams: examRepository, paper, audit: deps.audit });
@@ -45,6 +45,7 @@ export function createCbtModule(deps: {
     exams: examRepository, questions: questionRepository, attempts: attemptRepository, enrolments: enrolmentRepository,
     sessions: sessionRepository, structure: structureRepository, students: studentRepository, links: linkRepository,
     scope: deps.scope, paper, scheduler: deps.jobs.scheduler, retakes: retakeRepository, history: attemptHistoryRepository,
+    onGraded: (attemptId) => examService.recordAttempt(attemptId),
   });
   // What the background jobs actually do.
   deps.jobs.register({ autoSubmit: (attemptId) => attemptService.autoSubmit(attemptId), sweep: () => attemptService.sweep() });
@@ -52,7 +53,7 @@ export function createCbtModule(deps: {
   const examService = createExamService({
     exams: examRepository, questions: questionRepository, attempts: attemptRepository, enrolments: enrolmentRepository,
     sessions: sessionRepository, structure: structureRepository, assignments: assignmentRepository, staff: staffRepository,
-    settings: deps.settings, scores: scoreRepository, users: userRepository, notifier: deps.notifier, paper,
+    assessment: deps.assessment, scores: scoreRepository, users: userRepository, notifier: deps.notifier, paper,
     finalizeOverdueFor: (examId) => attemptService.finalizeOverdueFor(examId), audit: deps.audit, pictures,
     hasOpenRetakes: (examId) => retakeRepository.hasOpen(examId),
   });

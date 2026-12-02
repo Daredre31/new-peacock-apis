@@ -20,6 +20,7 @@ export const authUserSchema = z.object({
   emailVerified: z.boolean(),
   phoneVerified: z.boolean(),
   mustChangePassword: z.boolean(),
+  photoUrl: z.string().nullable().describe('The profile picture. Students have theirs on the student record'),
 });
 
 const userEnvelope = z.object({ user: authUserSchema });

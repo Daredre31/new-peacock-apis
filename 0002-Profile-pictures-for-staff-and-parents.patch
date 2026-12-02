@@ -1,0 +1,501 @@
+From 1cb76b18a3f892712d721d81fcd7baee578be57b Mon Sep 17 00:00:00 2001
+From: Daredre <goodaredre@gmail.com>
+Date: Fri, 27 Nov 2026 05:17:03 +0000
+Subject: [PATCH 2/4] Profile pictures for staff and parents
+
+---
+ src/config/constants.ts              |  2 +
+ src/modules/auth/auth.schema.ts      |  1 +
+ src/modules/auth/auth.service.ts     |  2 +
+ src/modules/users/parent.schema.ts   |  2 +-
+ src/modules/users/parent.service.ts  |  4 ++
+ src/modules/users/photo.routes.ts    | 46 +++++++++++++++++++
+ src/modules/users/photo.schema.ts    | 21 +++++++++
+ src/modules/users/photo.service.ts   | 62 ++++++++++++++++++++++++++
+ src/modules/users/staff.schema.ts    |  1 +
+ src/modules/users/staff.service.ts   |  4 ++
+ src/modules/users/user.model.ts      |  3 ++
+ src/modules/users/user.repository.ts | 10 +++++
+ src/modules/users/users.module.ts    |  8 +++-
+ src/openapi/index.ts                 |  2 +
+ tests/unit/userPhoto.test.ts         | 66 ++++++++++++++++++++++++++++
+ 15 files changed, 231 insertions(+), 3 deletions(-)
+ create mode 100644 src/modules/users/photo.routes.ts
+ create mode 100644 src/modules/users/photo.schema.ts
+ create mode 100644 src/modules/users/photo.service.ts
+ create mode 100644 tests/unit/userPhoto.test.ts
+
+diff --git a/src/config/constants.ts b/src/config/constants.ts
+index f5f17bf..776db3f 100644
+--- a/src/config/constants.ts
++++ b/src/config/constants.ts
+@@ -40,6 +40,8 @@ export const PERMISSIONS = {
+   'students:read': [SA, AD, TE, PA, ST], // service: assigned classes / own children / self
+   'students:write': [SA, AD],
+   'students:import': [SA, AD],
++  'profile-photo:self': [SA, AD, TE, PA], // your own photo; students use the passport photo flow
++  'profile-photo:manage': [SA, AD], // service: staff and parents only, and only roles the actor may manage
+   'passport-photos:submit': [PA, ST], // service: a student for themselves, a parent for a linked child
+   'passport-photos:read': [SA, AD, PA, ST], // service: same scope as above, admins see all
+   'passport-photos:review': [AD], // approve and reject
+diff --git a/src/modules/auth/auth.schema.ts b/src/modules/auth/auth.schema.ts
+index 1d9164a..292a10b 100644
+--- a/src/modules/auth/auth.schema.ts
++++ b/src/modules/auth/auth.schema.ts
+@@ -20,6 +20,7 @@ export const authUserSchema = z.object({
+   emailVerified: z.boolean(),
+   phoneVerified: z.boolean(),
+   mustChangePassword: z.boolean(),
++  photoUrl: z.string().nullable().describe('The profile picture. Students have theirs on the student record'),
+ });
+ 
+ const userEnvelope = z.object({ user: authUserSchema });
+diff --git a/src/modules/auth/auth.service.ts b/src/modules/auth/auth.service.ts
+index 67925a4..ad3216e 100644
+--- a/src/modules/auth/auth.service.ts
++++ b/src/modules/auth/auth.service.ts
+@@ -40,6 +40,7 @@ export interface AuthUserView {
+   emailVerified: boolean;
+   phoneVerified: boolean;
+   mustChangePassword: boolean;
++  photoUrl: string | null;
+ }
+ 
+ type SessionTokens = Pick<
+@@ -61,6 +62,7 @@ const toView = (user: UserRecord): AuthUserView => ({
+   emailVerified: user.emailVerified,
+   phoneVerified: user.phoneVerified,
+   mustChangePassword: user.mustChangePassword,
++  photoUrl: user.photoUrl,
+ });
+ 
+ export function createAuthService(deps: AuthServiceDeps) {
+diff --git a/src/modules/users/parent.schema.ts b/src/modules/users/parent.schema.ts
+index c77914b..079f9e2 100644
+--- a/src/modules/users/parent.schema.ts
++++ b/src/modules/users/parent.schema.ts
+@@ -56,7 +56,7 @@ export const childrenSchemas = {};
+ const parentView = z.object({
+   id: z.string(), firstName: z.string(), lastName: z.string(), address: z.string().nullable(),
+   email: z.string().nullable(), emailVerified: z.boolean(), phone: z.string().nullable(),
+-  status: z.enum(userStatus), mustChangePassword: z.boolean(), lastLoginAt: z.iso.datetime().nullable(), createdAt: z.iso.datetime(),
++  status: z.enum(userStatus), photoUrl: z.string().nullable(), mustChangePassword: z.boolean(), lastLoginAt: z.iso.datetime().nullable(), createdAt: z.iso.datetime(),
+ });
+ const linkView = z.object({
+   id: z.string(), parentId: z.string(), parentName: z.string(), studentId: z.string(), studentName: z.string(),
+diff --git a/src/modules/users/parent.service.ts b/src/modules/users/parent.service.ts
+index e0f2ffc..4c7de4c 100644
+--- a/src/modules/users/parent.service.ts
++++ b/src/modules/users/parent.service.ts
+@@ -28,6 +28,8 @@ export interface ParentServiceDeps {
+   passwords: Pick<PasswordService, 'generateTemporaryPassword' | 'hashPassword'>;
+   credentials: Pick<CredentialsService, 'issueInvite'>;
+   tokens: Pick<TokenService, 'revokeAllSessions'>;
++  /** Deletes the stored profile picture of a removed account. */
++  purgePhoto?: (userId: string) => Promise<void>;
+   audit: AuditPort;
+ }
+ 
+@@ -44,6 +46,7 @@ function toView(p: ParentRecord, user: UserRecord) {
+     emailVerified: user.emailVerified,
+     phone: user.phone,
+     status: user.status,
++    photoUrl: user.photoUrl,
+     mustChangePassword: user.mustChangePassword,
+     lastLoginAt: user.lastLoginAt ? user.lastLoginAt.toISOString() : null,
+     createdAt: user.createdAt.toISOString(),
+@@ -150,6 +153,7 @@ export function createParentService(deps: ParentServiceDeps) {
+         await parents.softDelete(userId, now, tx);
+       });
+       await tokens.revokeAllSessions(userId);
++      await deps.purgePhoto?.(userId);
+       await log('DELETED', actor, ctx, userId, toView(parent, user), null);
+     },
+   };
+diff --git a/src/modules/users/photo.routes.ts b/src/modules/users/photo.routes.ts
+new file mode 100644
+index 0000000..7d22fcf
+--- /dev/null
++++ b/src/modules/users/photo.routes.ts
+@@ -0,0 +1,46 @@
++import { Router, type Request, type RequestHandler } from 'express';
++import multer from 'multer';
++import { AppError } from '../../common/errors/AppError';
++import { authorize } from '../../common/middleware/authorize';
++import { validate, type Validated } from '../../common/middleware/validate';
++import { sendSuccess } from '../../common/utils/apiResponse';
++import { detectImageType } from '../../common/utils/image';
++import { contextOf, requireUser } from '../../common/utils/request';
++import { userPhotoSchemas } from './photo.schema';
++import type { UserPhotoService } from './photo.service';
++
++const uploadImage = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024, files: 1, fields: 0 } });
++
++/** The attached picture, checked by what it really is and not by what the client says it is. */
++function imageOf(req: Request): Buffer {
++  const file = req.file;
++  if (!file || !detectImageType(file.buffer)) {
++    throw new AppError('VALIDATION_ERROR', { details: [{ field: 'file', issue: 'Attach a JPEG, PNG or WebP image in the "file" field' }] });
++  }
++  return file.buffer;
++}
++
++export function createUserPhotoRouter(deps: { service: UserPhotoService; authenticate: RequestHandler }): Router {
++  const { service, authenticate: auth } = deps;
++  const router = Router();
++
++  router.put('/me/photo', auth, authorize('profile-photo:self'), uploadImage.single('file'), validate({}), async (req, res) => {
++    const user = requireUser(req);
++    sendSuccess(res, await service.set(user, user.id, imageOf(req), contextOf(req)));
++  });
++  router.delete('/me/photo', auth, authorize('profile-photo:self'), validate({}), async (req, res) => {
++    const user = requireUser(req);
++    sendSuccess(res, await service.remove(user, user.id, contextOf(req)));
++  });
++
++  router.put('/users/:id/photo', auth, authorize('profile-photo:manage'), uploadImage.single('file'), validate(userPhotoSchemas), async (req, res) => {
++    const { params } = req.validated as Validated<typeof userPhotoSchemas>;
++    sendSuccess(res, await service.set(requireUser(req), params.id, imageOf(req), contextOf(req)));
++  });
++  router.delete('/users/:id/photo', auth, authorize('profile-photo:manage'), validate(userPhotoSchemas), async (req, res) => {
++    const { params } = req.validated as Validated<typeof userPhotoSchemas>;
++    sendSuccess(res, await service.remove(requireUser(req), params.id, contextOf(req)));
++  });
++
++  return router;
++}
+diff --git a/src/modules/users/photo.schema.ts b/src/modules/users/photo.schema.ts
+new file mode 100644
+index 0000000..b6df775
+--- /dev/null
++++ b/src/modules/users/photo.schema.ts
+@@ -0,0 +1,21 @@
++import { z } from 'zod';
++import { PERMISSIONS } from '../../config/constants';
++import type { OpenApiRegistry } from '../../openapi/registry';
++
++const idParams = z.object({ id: z.string().regex(/^[a-f0-9]{24}$/) });
++export const userPhotoSchemas = { params: idParams };
++
++const photoView = z.object({ userId: z.string(), photoUrl: z.string().nullable() });
++
++export function registerUserPhotoOperations(registry: OpenApiRegistry): void {
++  const tags = ['profile-photo'];
++  const own = PERMISSIONS['profile-photo:self'];
++  const manage = PERMISSIONS['profile-photo:manage'];
++  const done = { status: 200, description: 'Done', data: photoView };
++  const fileNote = 'field "file", JPEG, PNG or WebP, max 2 MB. Cropped around the face and stored in Cloudinary, only the URL is saved. Applies immediately';
++
++  registry.register({ method: 'put', path: '/me/photo', operationId: 'uploadMyPhoto', summary: `Upload or replace your own profile picture (${fileNote}). For a super admin, admin, teacher or parent. Students use /students/{id}/passport-photo`, tags, roles: own, upload: true, success: done, errors: ['VALIDATION_ERROR', 'SERVICE_UNAVAILABLE'] });
++  registry.register({ method: 'delete', path: '/me/photo', operationId: 'deleteMyPhoto', summary: 'Remove your own profile picture', tags, roles: own, success: done });
++  registry.register({ method: 'put', path: '/users/{id}/photo', operationId: 'uploadUserPhoto', summary: `Upload or replace the profile picture of a staff member or parent you may manage (${fileNote}). Admins manage teachers and parents; the super admin also manages admins. Students are not included`, tags, roles: manage, request: { params: idParams }, upload: true, success: done, errors: ['NOT_FOUND', 'FORBIDDEN', 'VALIDATION_ERROR', 'SERVICE_UNAVAILABLE'] });
++  registry.register({ method: 'delete', path: '/users/{id}/photo', operationId: 'deleteUserPhoto', summary: 'Remove the profile picture of a staff member or parent you may manage', tags, roles: manage, request: { params: idParams }, success: done, errors: ['NOT_FOUND', 'FORBIDDEN'] });
++}
+diff --git a/src/modules/users/photo.service.ts b/src/modules/users/photo.service.ts
+new file mode 100644
+index 0000000..a4db700
+--- /dev/null
++++ b/src/modules/users/photo.service.ts
+@@ -0,0 +1,62 @@
++import { AppError } from '../../common/errors/AppError';
++import { assertCanManageRole } from '../../common/scope';
++import { logger } from '../../common/utils/logger';
++import { ROLES, type Role } from '../../config/constants';
++import type { ImageStore } from '../../integrations/imageStore';
++import { recordSafely, type AuditPort } from '../audit/audit.port';
++import type { userRepository } from './user.repository';
++
++interface Actor { id: string; role: Role }
++interface Context { ip: string; requestId: string }
++
++/** One fixed image id per person: uploading again replaces the old picture in place, so nothing is left behind. */
++const publicIdOf = (userId: string): string => `peacock/users/${userId}`;
++
++/** The profile picture of a super admin, admin, teacher or parent. Students keep their passport photo flow, which an admin approves. */
++export function createUserPhotoService(deps: {
++  users: Pick<typeof userRepository, 'findById' | 'setPhoto'>;
++  images: ImageStore;
++  audit: AuditPort;
++}) {
++  const { users, images, audit } = deps;
++
++  /** Yourself, or someone whose account your role may manage. */
++  async function target(actor: Actor, userId: string) {
++    const user = await users.findById(userId);
++    if (!user) throw new AppError('NOT_FOUND');
++    if (user.role === ROLES.STUDENT) throw new AppError('FORBIDDEN', { message: 'A student photo goes through the passport photo flow' });
++    if (actor.id !== user.id) assertCanManageRole(actor.role, user.role);
++    return user;
++  }
++
++  const log = (action: string, actor: Actor, ctx: Context, userId: string, before: string | null, after: string | null) =>
++    recordSafely(audit, { action, actorId: actor.id, entityType: 'user', entityId: userId, ip: ctx.ip, requestId: ctx.requestId, before: { photoUrl: before }, after: { photoUrl: after } });
++
++  return {
++    async set(actor: Actor, userId: string, image: Buffer, ctx: Context): Promise<{ userId: string; photoUrl: string | null }> {
++      const user = await target(actor, userId);
++      const stored = await images.upload(image, publicIdOf(userId));
++      await users.setPhoto(userId, stored.url);
++      await log('USER_PHOTO_SET', actor, ctx, userId, user.photoUrl, stored.url);
++      return { userId, photoUrl: stored.url };
++    },
++
++    async remove(actor: Actor, userId: string, ctx: Context): Promise<{ userId: string; photoUrl: string | null }> {
++      const user = await target(actor, userId);
++      if (user.photoUrl) {
++        // A failed delete only leaves a stray file, so it must not stop the picture being cleared.
++        await images.remove(publicIdOf(userId)).catch((err: unknown) => logger.warn({ err }, 'could not remove a profile picture'));
++        await users.setPhoto(userId, null);
++        await log('USER_PHOTO_REMOVED', actor, ctx, userId, user.photoUrl, null);
++      }
++      return { userId, photoUrl: null };
++    },
++
++    /** Used when an account is deleted. */
++    async purge(userId: string): Promise<void> {
++      await images.remove(publicIdOf(userId)).catch((err: unknown) => logger.warn({ err }, 'could not remove a profile picture'));
++    },
++  };
++}
++
++export type UserPhotoService = ReturnType<typeof createUserPhotoService>;
+diff --git a/src/modules/users/staff.schema.ts b/src/modules/users/staff.schema.ts
+index 36c7d9e..969f2e0 100644
+--- a/src/modules/users/staff.schema.ts
++++ b/src/modules/users/staff.schema.ts
+@@ -84,6 +84,7 @@ export const staffViewSchema = z.object({
+   emailVerified: z.boolean(),
+   phone: z.string().nullable(),
+   status: z.enum(statusValues),
++  photoUrl: z.string().nullable(),
+   mustChangePassword: z.boolean(),
+   lastLoginAt: z.iso.datetime().nullable(),
+   createdAt: z.iso.datetime(),
+diff --git a/src/modules/users/staff.service.ts b/src/modules/users/staff.service.ts
+index 3554d6d..2ed6e5c 100644
+--- a/src/modules/users/staff.service.ts
++++ b/src/modules/users/staff.service.ts
+@@ -34,6 +34,8 @@ export interface StaffServiceDeps {
+   passwords: Pick<PasswordService, 'generateTemporaryPassword' | 'hashPassword'>;
+   credentials: Pick<CredentialsService, 'issueInvite'>;
+   tokens: Pick<TokenService, 'revokeAllSessions'>;
++  /** Deletes the stored profile picture of a removed account. */
++  purgePhoto?: (userId: string) => Promise<void>;
+   audit: AuditPort;
+ }
+ 
+@@ -54,6 +56,7 @@ function toView(staff: StaffRecord, user: UserRecord) {
+     emailVerified: user.emailVerified,
+     phone: user.phone,
+     status: user.status,
++    photoUrl: user.photoUrl,
+     mustChangePassword: user.mustChangePassword,
+     lastLoginAt: user.lastLoginAt ? user.lastLoginAt.toISOString() : null,
+     createdAt: user.createdAt.toISOString(),
+@@ -208,6 +211,7 @@ export function createStaffService(deps: StaffServiceDeps) {
+         await staffRepo.softDelete(userId, now, session);
+       });
+       await tokens.revokeAllSessions(userId);
++      await deps.purgePhoto?.(userId);
+ 
+       await log(type, 'DELETED', actor, ctx, userId, toView(staff, user), null);
+     },
+diff --git a/src/modules/users/user.model.ts b/src/modules/users/user.model.ts
+index 72ae591..21ba15f 100644
+--- a/src/modules/users/user.model.ts
++++ b/src/modules/users/user.model.ts
+@@ -15,6 +15,8 @@ export interface UserDocument {
+   readOnly: boolean;
+   /** A teacher the admin has allowed to run the school library. */
+   isLibrarian: boolean;
++  /** The person's profile picture (staff, parents, super admin). Students keep theirs in the student passport. */
++  photoUrl?: string | null;
+   failedLoginCount: number;
+   lockedUntil?: Date | null;
+   lastLoginAt?: Date | null;
+@@ -54,6 +56,7 @@ const userSchema = new mongoose.Schema<UserDocument>(
+     mustChangePassword: { type: Boolean, default: false },
+     readOnly: { type: Boolean, default: false },
+     isLibrarian: { type: Boolean, default: false },
++    photoUrl: { type: String, default: null, maxlength: 500 },
+     failedLoginCount: { type: Number, default: 0, min: 0 },
+     lockedUntil: { type: Date, default: null },
+     lastLoginAt: { type: Date, default: null },
+diff --git a/src/modules/users/user.repository.ts b/src/modules/users/user.repository.ts
+index 411836d..e357d34 100644
+--- a/src/modules/users/user.repository.ts
++++ b/src/modules/users/user.repository.ts
+@@ -17,6 +17,7 @@ export interface UserRecord {
+   mustChangePassword: boolean;
+   readOnly: boolean;
+   isLibrarian: boolean;
++  photoUrl: string | null;
+   failedLoginCount: number;
+   lockedUntil: Date | null;
+   lastLoginAt: Date | null;
+@@ -61,6 +62,7 @@ function toRecord(doc: Lean): UserRecord {
+     mustChangePassword: doc.mustChangePassword,
+     readOnly: doc.readOnly === true,
+     isLibrarian: doc.isLibrarian === true,
++    photoUrl: doc.photoUrl ?? null,
+     failedLoginCount: doc.failedLoginCount,
+     lockedUntil: doc.lockedUntil ?? null,
+     lastLoginAt: doc.lastLoginAt ?? null,
+@@ -124,6 +126,13 @@ async function setReadOnly(id: string, readOnly: boolean, session?: ClientSessio
+   return result.matchedCount > 0;
+ }
+ 
++/** Sets or clears the profile picture. False means no active user has that id. */
++async function setPhoto(id: string, photoUrl: string | null): Promise<boolean> {
++  if (!OBJECT_ID.test(id)) return false;
++  const result = await UserModel.updateOne({ _id: id, deletedAt: null }, { $set: { photoUrl } });
++  return result.matchedCount > 0;
++}
++
+ /** Only teachers can be librarians. Admins already can run the library. False means no active teacher has that id. */
+ async function setLibrarian(id: string, isLibrarian: boolean): Promise<boolean> {
+   if (!OBJECT_ID.test(id)) return false;
+@@ -357,6 +366,7 @@ export const userRepository = {
+   clearMustChangePasswordForRole,
+   findById,
+   setReadOnly,
++  setPhoto,
+   setLibrarian,
+   listLibrarians,
+   findAuth,
+diff --git a/src/modules/users/users.module.ts b/src/modules/users/users.module.ts
+index 743ac36..bd1f8da 100644
+--- a/src/modules/users/users.module.ts
++++ b/src/modules/users/users.module.ts
+@@ -18,6 +18,8 @@ import { parentRepository } from './parent.repository';
+ import { createParentRouter } from './parent.routes';
+ import { createParentService } from './parent.service';
+ import { createScopePorts } from './scope.ports';
++import { createUserPhotoRouter } from './photo.routes';
++import { createUserPhotoService } from './photo.service';
+ import { createSecurityRouter } from './security.routes';
+ import { createSecurityService } from './security.service';
+ import { createStaffRouter } from './staff.routes';
+@@ -77,7 +79,8 @@ export function createUsersModule(deps: {
+     }
+   }
+ 
+-  const staffService = createStaffService({ users: userRepository, staff: staffRepository, ...common });
++  const photoService = createUserPhotoService({ users: userRepository, images, audit });
++  const staffService = createStaffService({ users: userRepository, staff: staffRepository, purgePhoto: photoService.purge, ...common });
+   const studentService = createStudentService({
+     users: userRepository,
+     students: studentRepository,
+@@ -97,7 +100,7 @@ export function createUsersModule(deps: {
+     structure: structureRepository,
+     audit,
+   });
+-  const parentService = createParentService({ users: userRepository, parents: parentRepository, ...common });
++  const parentService = createParentService({ users: userRepository, parents: parentRepository, purgePhoto: photoService.purge, ...common });
+   const linkService = createLinkService({
+     links: linkRepository,
+     parents: parentRepository,
+@@ -129,6 +132,7 @@ export function createUsersModule(deps: {
+     }),
+   );
+   router.use(createSecurityRouter({ service: securityService, authenticate }));
++  router.use(createUserPhotoRouter({ service: photoService, authenticate }));
+ 
+   return { router, scope, armIdsOfUser, students: studentService, parents: parentService, links: linkService };
+ }
+\ No newline at end of file
+diff --git a/src/openapi/index.ts b/src/openapi/index.ts
+index 628af9f..75a490e 100644
+--- a/src/openapi/index.ts
++++ b/src/openapi/index.ts
+@@ -21,6 +21,7 @@ import { registerSettingsOperations } from '../modules/settings/settings.schema'
+ import { registerLibraryOperations } from '../modules/library/library.schema';
+ import { registerPromotionOperations } from '../modules/promotions/promotion.schema';
+ import { registerAssessmentOperations } from '../modules/assessment/assessment.schema';
++import { registerUserPhotoOperations } from '../modules/users/photo.schema';
+ import { registerResultsOperations } from '../modules/results/results.schema';
+ import { registerCbtOperations } from '../modules/cbt/cbt.schema';
+ import { registerTimetableOperations } from '../modules/timetable/timetable.schema';
+@@ -55,6 +56,7 @@ export function createOperationRegistry(): OpenApiRegistry {
+     registerTaskOperations(registry);
+   registerSettingsOperations(registry);
+   registerAssessmentOperations(registry);
++  registerUserPhotoOperations(registry);
+   registerResultsOperations(registry);
+   registerPromotionOperations(registry);
+   registerLibraryOperations(registry);
+diff --git a/tests/unit/userPhoto.test.ts b/tests/unit/userPhoto.test.ts
+new file mode 100644
+index 0000000..b64c87b
+--- /dev/null
++++ b/tests/unit/userPhoto.test.ts
+@@ -0,0 +1,66 @@
++import { describe, expect, it } from 'vitest';
++import { createUserPhotoService } from '../../src/modules/users/photo.service';
++import { ROLES, type Role } from '../../src/config/constants';
++
++const ctx = { ip: '127.0.0.1', requestId: 'r1' };
++const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
++
++function setup(users: Record<string, { role: Role; photoUrl: string | null }>) {
++  const stored = new Map<string, string>();
++  const removed: string[] = [];
++  const audited: string[] = [];
++  const service = createUserPhotoService({
++    users: {
++      findById: async (id: string) => (users[id] ? ({ id, ...users[id] } as never) : null),
++      setPhoto: async (id: string, url: string | null) => { if (users[id]) users[id].photoUrl = url; return Boolean(users[id]); },
++    },
++    images: {
++      upload: async (_b: Buffer, publicId: string) => { stored.set(publicId, `https://img/${publicId}`); return { url: `https://img/${publicId}` }; },
++      remove: async (publicId: string) => { removed.push(publicId); stored.delete(publicId); },
++      promote: async () => ({ url: '' }),
++    },
++    audit: { record: async (e: { action: string }) => { audited.push(e.action); } } as never,
++  });
++  return { service, stored, removed, audited, users };
++}
++
++describe('profile photo', () => {
++  it('lets a teacher set and remove their own picture', async () => {
++    const { service, users, removed, audited } = setup({ t1: { role: ROLES.TEACHER, photoUrl: null } });
++    const set = await service.set({ id: 't1', role: ROLES.TEACHER }, 't1', png, ctx);
++    expect(set.photoUrl).toBe('https://img/peacock/users/t1');
++    expect(users.t1?.photoUrl).toBe('https://img/peacock/users/t1');
++    const gone = await service.remove({ id: 't1', role: ROLES.TEACHER }, 't1', ctx);
++    expect(gone.photoUrl).toBe(null);
++    expect(removed).toEqual(['peacock/users/t1']);
++    expect(audited).toEqual(['USER_PHOTO_SET', 'USER_PHOTO_REMOVED']);
++  });
++
++  it('lets an admin set a teacher or parent picture, but never an admin or super admin one', async () => {
++    const { service } = setup({ t1: { role: ROLES.TEACHER, photoUrl: null }, p1: { role: ROLES.PARENT, photoUrl: null }, a2: { role: ROLES.ADMIN, photoUrl: null }, s1: { role: ROLES.SUPER_ADMIN, photoUrl: null } });
++    const admin = { id: 'a1', role: ROLES.ADMIN };
++    expect((await service.set(admin, 't1', png, ctx)).photoUrl).not.toBe(null);
++    expect((await service.set(admin, 'p1', png, ctx)).photoUrl).not.toBe(null);
++    await expect(service.set(admin, 'a2', png, ctx)).rejects.toMatchObject({ code: 'FORBIDDEN' });
++    await expect(service.set(admin, 's1', png, ctx)).rejects.toMatchObject({ code: 'FORBIDDEN' });
++  });
++
++  it('lets the super admin manage an admin, and anyone manage themselves', async () => {
++    const { service } = setup({ a2: { role: ROLES.ADMIN, photoUrl: null } });
++    expect((await service.set({ id: 's1', role: ROLES.SUPER_ADMIN }, 'a2', png, ctx)).photoUrl).not.toBe(null);
++    expect((await service.set({ id: 'a2', role: ROLES.ADMIN }, 'a2', png, ctx)).photoUrl).not.toBe(null);
++  });
++
++  it('refuses a teacher touching someone else, and any student', async () => {
++    const { service } = setup({ t2: { role: ROLES.TEACHER, photoUrl: null }, st: { role: ROLES.STUDENT, photoUrl: null } });
++    await expect(service.set({ id: 't1', role: ROLES.TEACHER }, 't2', png, ctx)).rejects.toMatchObject({ code: 'FORBIDDEN' });
++    await expect(service.set({ id: 'a1', role: ROLES.ADMIN }, 'st', png, ctx)).rejects.toMatchObject({ code: 'FORBIDDEN' });
++  });
++
++  it('answers not found for an unknown account and does nothing when removing a picture that was never set', async () => {
++    const { service, removed } = setup({ t1: { role: ROLES.TEACHER, photoUrl: null } });
++    await expect(service.set({ id: 'a1', role: ROLES.ADMIN }, 'nobody', png, ctx)).rejects.toMatchObject({ code: 'NOT_FOUND' });
++    await service.remove({ id: 't1', role: ROLES.TEACHER }, 't1', ctx);
++    expect(removed).toEqual([]);
++  });
++});
+-- 
+2.43.0
+

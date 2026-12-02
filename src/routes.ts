@@ -8,6 +8,7 @@ import type { ImageStore } from './integrations/imageStore';
 import type { Mailer } from './integrations/mailer';
 import { createAcademicsModule } from './modules/academics/academics.module';
 import { createAdmissionsModule } from './modules/admissions/admissions.module';
+import { createAssessmentModule } from './modules/assessment/assessment.module';
 import { createAuditRouter } from './modules/audit/audit.routes';
 import type { AuditService } from './modules/audit/audit.service';
 import type { AuthModule } from './modules/auth/auth.module';
@@ -20,7 +21,6 @@ import { createLibraryModule } from './modules/library/library.module';
 import { createPromotionsModule } from './modules/promotions/promotions.module';
 import { createPortalModule } from './modules/portal/portal.module';
 import { createResultsModule } from './modules/results/results.module';
-import { scoreRepository } from './modules/results/score.repository';
 import { createSettingsModule } from './modules/settings/settings.module';
 import { createTasksModule } from './modules/tasks/tasks.module';
 import { createUsersModule } from './modules/users/users.module';
@@ -56,9 +56,12 @@ export function createRoutes({ health, auth, audit, store, rateLimitRedis, maile
   router.use(academics.router);
 
   // Settings come before the modules that read them, and that includes users (the student password rule).
+  // The assessment structure (score components and grade bands) is kept in versions, and settings and results both read it.
+  const assessment = createAssessmentModule({ audit, auth });
+  router.use(assessment.router);
+
   const settings = createSettingsModule({
-    audit, auth, images,
-    assessmentInUse: () => scoreRepository.anyExists(),
+    audit, auth, images, assessment: assessment.service,
     onStudentPasswordChangeOff: () => userRepository.clearMustChangePasswordForRole(ROLES.STUDENT),
   });
   router.use(settings.router);
@@ -92,7 +95,7 @@ export function createRoutes({ health, auth, audit, store, rateLimitRedis, maile
   router.use(tasks.router);
 
   const results = createResultsModule({
-    audit, auth, scope: users.scope, notifier: communication.notifier, settings: settings.service, store,
+    audit, auth, scope: users.scope, notifier: communication.notifier, settings: settings.service, assessment: assessment.service, store,
     reportGate: fees.reportGate,
   });
   router.use(results.router);
@@ -102,7 +105,7 @@ export function createRoutes({ health, auth, audit, store, rateLimitRedis, maile
 
   router.use(createLibraryModule({ audit, auth }).router);
 
-  const cbt = createCbtModule({ audit, auth, scope: users.scope, notifier: communication.notifier, settings: settings.service, store, jobs: examJobs, images });
+  const cbt = createCbtModule({ audit, auth, scope: users.scope, notifier: communication.notifier, assessment: assessment.service, store, jobs: examJobs, images });
   router.use(cbt.router);
 
   router.use(

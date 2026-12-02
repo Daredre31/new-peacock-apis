@@ -1,12 +1,9 @@
 import { AppError } from '../../common/errors/AppError';
 import type { ScopeService } from '../../common/scope/scope.service';
-import { ROLES, SCHOOL_NAME, type Role } from '../../config/constants';
+import { ROLES, type Role } from '../../config/constants';
 import type { sessionRepository } from '../academics/session.repository';
-import type { attendanceRepository } from '../attendance/attendance.repository';
-import type { staffRepository } from '../users/staff.repository';
-import type { reportCardRepository } from './reportCard.repository';
-import { renderReportCard } from './reportCard.pdf';
-import { attendanceSummaryOf, termDates, type ArmTermResults, type ResultsContext } from './results.context';
+import type { ReportCardsService } from './reportCards.service';
+import type { ArmTermResults, ResultsContext } from './results.context';
 import type { scoreRepository } from './score.repository';
 
 interface Actor { id: string; role: Role }
@@ -18,15 +15,13 @@ export const openReportGate: ReportGate = { isWithheld: async () => false };
 export function createStudentResultsService(deps: {
   ctx: ResultsContext;
   scores: Pick<typeof scoreRepository, 'forStudent'>;
-  reportCards: Pick<typeof reportCardRepository, 'forStudentTerm'>;
   sessions: Pick<typeof sessionRepository, 'findSession'>;
-  staff: Pick<typeof staffRepository, 'nameMap'>;
-  attendance: Pick<typeof attendanceRepository, 'summaryForMany'>;
+  /** Builds and prints the card, so the PDF here and the card endpoints can never differ. */
+  cards: Pick<ReportCardsService, 'assemble' | 'render'>;
   scope: Pick<ScopeService, 'assertCanAccessStudent'>;
   gate: ReportGate;
-  school?: { getName(): Promise<string> }
 }) {
-  const { ctx, scores, reportCards, sessions, staff, attendance, scope, gate } = deps;
+  const { ctx, scores, sessions, cards, scope, gate } = deps;
 
   const seesUnpublished = (role: Role): boolean => role === ROLES.ADMIN || role === ROLES.SUPER_ADMIN;
   const guarded = (role: Role): boolean => role === ROLES.PARENT || role === ROLES.STUDENT;
@@ -90,28 +85,9 @@ export function createStudentResultsService(deps: {
         throw new AppError('CONFLICT', { message: 'This report card is withheld until outstanding fees are cleared. Please contact the school.' });
       }
 
-      const [card, sessionRecord, teacherNames] = await Promise.all([
-        reportCards.forStudentTerm(studentId, termId), sessions.findSession(results.term.sessionId),
-        results.arm.classTeacherId ? staff.nameMap([results.arm.classTeacherId]) : Promise.resolve(new Map<string, string>()),
-      ]);
-      const { from, to } = termDates(results.term);
-      const attendanceSummary = results.published && card?.attendance
-        ? card.attendance
-        : attendanceSummaryOf((await attendance.summaryForMany([studentId], from, to)).get(studentId));
-
-      const buffer = await renderReportCard({
-        school: deps.school ? await deps.school.getName() : SCHOOL_NAME, studentName: me.name, admissionNo: me.admissionNo, className: results.classArmName,
-        termName: results.term.name, sessionName: sessionRecord?.name ?? '',
-        componentHeaders: results.config.components.map((c) => `${c.key} /${c.max}`),
-        rows: results.subjects.flatMap((sub) => {
-          const line = me.lines.get(sub.id);
-          return line ? [{ subject: sub.name, components: results.config.components.map((c) => line.components[c.key] ?? null), total: line.total, grade: line.grade, remark: line.remark }] : [];
-        }),
-        grandTotal: me.grandTotal, average: me.average, position: me.position, classSize: results.students.length,
-        attendance: attendanceSummary, conduct: card?.conduct ?? null, remark: card?.remark ?? null,
-        classTeacher: results.arm.classTeacherId ? (teacherNames.get(results.arm.classTeacherId) ?? null) : null,
-        provisional: !results.published,
-      });
+      const [card] = await cards.assemble(results, [studentId]);
+      if (!card) throw new AppError('NOT_FOUND');
+      const buffer = await cards.render([card]);
       return { filename: `report-card-${me.admissionNo.replace(/[^A-Za-z0-9]/g, '-')}.pdf`, buffer };
     },
   };

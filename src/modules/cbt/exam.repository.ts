@@ -145,9 +145,14 @@ async function pause(id: string, at: Date, reason: string | null, session: mongo
 
 /** Ends a pause and pushes the window's end back by the length of the pause. Null if the exam was not paused. */
 async function resume(id: string, pausedMs: number, session: mongoose.ClientSession): Promise<ExamRecord | null> {
+  // Plain updates only. Mongoose refuses an update written as an aggregation pipeline unless a special option is set,
+  // which is what made resuming fail with "Something went wrong". The window end it read must still be the current one,
+  // so a change made in between makes the update find nothing instead of overwriting it.
+  const current = await ExamModel.findOne({ _id: id, pausedAt: { $ne: null } }, { windowEnd: 1 }, { session }).lean<{ windowEnd: Date }>();
+  if (!current) return null;
   const row = await ExamModel.findOneAndUpdate(
-    { _id: id, pausedAt: { $ne: null } },
-    [{ $set: { pausedAt: null, pauseReason: null, windowEnd: { $add: ['$windowEnd', pausedMs] } } }],
+    { _id: id, pausedAt: { $ne: null }, windowEnd: current.windowEnd },
+    { $set: { pausedAt: null, pauseReason: null, windowEnd: new Date(current.windowEnd.getTime() + pausedMs) } },
     { new: true, session },
   ).lean<Row>();
   return row ? toRecord(row) : null;

@@ -6,7 +6,7 @@ import { buildPageMeta, sendCreated, sendSuccess } from '../../common/utils/apiR
 import { contextOf, requireUser } from '../../common/utils/request';
 import { ROLES } from '../../config/constants';
 import {
-  createNoticeSchemas, listAttendanceSchemas, listNoticesSchemas, listStaffAttendanceSchemas,
+  breakIdSchemas, calendarSchemas, createBreakSchemas, createNoticeSchemas, listBreaksSchemas, updateBreakSchemas, listAttendanceSchemas, listNoticesSchemas, listStaffAttendanceSchemas,
   markClassSchemas, markStaffSchemas, studentAttendanceSchemas,
 } from './attendance.schema';
 import type { AttendanceService } from './attendance.service';
@@ -18,6 +18,29 @@ export function createAttendanceRouter(deps: { service: AttendanceService; authe
   router.put('/attendance/class-arms/:id', auth, authorize('attendance:mark'), validate(markClassSchemas), async (req, res) => {
     const { params, body } = req.validated as Validated<typeof markClassSchemas>;
     sendSuccess(res, await s.markClassDay(requireUser(req), params.id, body, contextOf(req)));
+  });
+
+  router.get('/attendance/class-arms/:id/calendar', auth, authorize('attendance:mark'), validate(calendarSchemas), async (req, res) => {
+    const { params, query } = req.validated as Validated<typeof calendarSchemas>;
+    sendSuccess(res, await s.calendar(requireUser(req), params.id, query.termId));
+  });
+
+  router.get('/attendance/breaks', auth, authorize('attendance:read'), validate(listBreaksSchemas), async (req, res) => {
+    const { query } = req.validated as Validated<typeof listBreaksSchemas>;
+    sendSuccess(res, await s.listBreaks(query));
+  });
+  router.post('/attendance/breaks', auth, authorize('attendance-breaks:write'), validate(createBreakSchemas), async (req, res) => {
+    const { body } = req.validated as Validated<typeof createBreakSchemas>;
+    sendCreated(res, await s.createBreak(requireUser(req), body, contextOf(req)));
+  });
+  router.patch('/attendance/breaks/:id', auth, authorize('attendance-breaks:write'), validate(updateBreakSchemas), async (req, res) => {
+    const { params, body } = req.validated as Validated<typeof updateBreakSchemas>;
+    sendSuccess(res, await s.updateBreak(requireUser(req), params.id, body, contextOf(req)));
+  });
+  router.delete('/attendance/breaks/:id', auth, authorize('attendance-breaks:write'), validate(breakIdSchemas), async (req, res) => {
+    const { params } = req.validated as Validated<typeof breakIdSchemas>;
+    await s.deleteBreak(requireUser(req), params.id, contextOf(req));
+    sendSuccess(res, null);
   });
 
   router.get('/attendance', auth, authorize('attendance:read'), validate(listAttendanceSchemas), async (req, res) => {

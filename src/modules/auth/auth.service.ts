@@ -40,6 +40,7 @@ export interface AuthUserView {
   emailVerified: boolean;
   phoneVerified: boolean;
   mustChangePassword: boolean;
+  photoUrl: string | null;
 }
 
 type SessionTokens = Pick<
@@ -61,6 +62,7 @@ const toView = (user: UserRecord): AuthUserView => ({
   emailVerified: user.emailVerified,
   phoneVerified: user.phoneVerified,
   mustChangePassword: user.mustChangePassword,
+  photoUrl: user.photoUrl,
 });
 
 export function createAuthService(deps: AuthServiceDeps) {

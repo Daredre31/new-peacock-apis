@@ -39,8 +39,20 @@ const armView = (arm: ArmRecord, className: string) => ({
   name: arm.name,
   displayName: `${className} ${arm.name}`,
   classTeacherId: arm.classTeacherId,
+  department: arm.department,
+  subjectIds: arm.subjectIds,
 });
 export type ArmView = ReturnType<typeof armView>;
+
+/** An arm can only study subjects its class offers. */
+function assertClassOffers(offered: string[], subjectIds: string[]): string[] {
+  const unique = [...new Set(subjectIds)];
+  const notOffered = unique.filter((id) => !offered.includes(id));
+  if (notOffered.length > 0) {
+    throw new AppError('VALIDATION_ERROR', { details: notOffered.slice(0, 50).map((id) => ({ field: 'subjectIds', issue: `The class does not offer subject ${id}. Add it to the class first` })) });
+  }
+  return unique;
+}
 
 export function createStructureService(deps: { audit: AuditPort }) {
   const log = (
@@ -118,21 +130,27 @@ export function createStructureService(deps: { audit: AuditPort }) {
       return { items: await armsWithClassNames(items), total };
     },
 
-    async createArm(input: { classId: string; name: string }, actor: Actor, ctx: Context): Promise<ArmView> {
+    async createArm(input: { classId: string; name: string; department?: string | null | undefined; subjectIds?: string[] | undefined }, actor: Actor, ctx: Context): Promise<ArmView> {
       const parent = await repo.findClass(input.classId);
       if (!parent) throw fail('classId', 'Class not found');
+      const subjectIds = input.subjectIds ? assertClassOffers(parent.subjectIds, input.subjectIds) : [];
 
-      const created = await guarded(() => repo.createArm(input), 'This class already has an arm with that name');
+      const created = await guarded(() => repo.createArm({ classId: input.classId, name: input.name, department: input.department ?? null, subjectIds }), 'This class already has an arm with that name');
       const view = armView(created, parent.name);
       await log('CLASS_ARM_CREATED', 'classArm', actor, ctx, created.id, null, view);
       return view;
     },
 
-    async updateArm(id: string, patch: { name: string }, actor: Actor, ctx: Context): Promise<ArmView> {
+    async updateArm(id: string, patch: { name?: string | undefined; department?: string | null | undefined; subjectIds?: string[] | undefined }, actor: Actor, ctx: Context): Promise<ArmView> {
       const before = await repo.findArm(id);
       if (!before) throw new AppError('NOT_FOUND');
+      const next = {
+        ...(patch.name !== undefined && { name: patch.name }),
+        ...(patch.department !== undefined && { department: patch.department }),
+        ...(patch.subjectIds !== undefined && { subjectIds: assertClassOffers((await repo.findClass(before.classId))?.subjectIds ?? [], patch.subjectIds) }),
+      };
 
-      const after = await guarded(() => repo.updateArm(id, patch), 'This class already has an arm with that name');
+      const after = await guarded(() => repo.updateArm(id, next), 'This class already has an arm with that name');
       if (!after) throw new AppError('NOT_FOUND');
 
       const [view] = await armsWithClassNames([after]);

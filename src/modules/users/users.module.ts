@@ -18,6 +18,8 @@ import { parentRepository } from './parent.repository';
 import { createParentRouter } from './parent.routes';
 import { createParentService } from './parent.service';
 import { createScopePorts } from './scope.ports';
+import { createUserPhotoRouter } from './photo.routes';
+import { createUserPhotoService } from './photo.service';
 import { createSecurityRouter } from './security.routes';
 import { createSecurityService } from './security.service';
 import { createStaffRouter } from './staff.routes';
@@ -77,7 +79,8 @@ export function createUsersModule(deps: {
     }
   }
 
-  const staffService = createStaffService({ users: userRepository, staff: staffRepository, ...common });
+  const photoService = createUserPhotoService({ users: userRepository, images, audit });
+  const staffService = createStaffService({ users: userRepository, staff: staffRepository, purgePhoto: photoService.purge, ...common });
   const studentService = createStudentService({
     users: userRepository,
     students: studentRepository,
@@ -97,7 +100,7 @@ export function createUsersModule(deps: {
     structure: structureRepository,
     audit,
   });
-  const parentService = createParentService({ users: userRepository, parents: parentRepository, ...common });
+  const parentService = createParentService({ users: userRepository, parents: parentRepository, purgePhoto: photoService.purge, ...common });
   const linkService = createLinkService({
     links: linkRepository,
     parents: parentRepository,
@@ -129,6 +132,7 @@ export function createUsersModule(deps: {
     }),
   );
   router.use(createSecurityRouter({ service: securityService, authenticate }));
+  router.use(createUserPhotoRouter({ service: photoService, authenticate }));
 
   return { router, scope, armIdsOfUser, students: studentService, parents: parentService, links: linkService };
 }

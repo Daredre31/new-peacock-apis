@@ -14,7 +14,7 @@ const requestItem = z.object({ id: z.string(), reference: z.string(), type: z.st
 const fees = z.record(z.string(), z.unknown()).nullable();
 
 const statsShape = {
-  generatedAt: iso, date: z.string(), term: idName.nullable(),
+  generatedAt: iso, date: z.string(), breakToday: z.object({ name: z.string(), type: z.string() }).nullable().describe('Set when today is a public holiday or other school break'), term: idName.nullable(),
   counts: z.object({ students: num, teachers: num, admins: num, staff: num, parents: num }),
   staffToday: z.object({ total: num, present: num, late: num, onLeave: num, absent: num, notMarked: num, available: num }),
   attendanceToday: z.object({ marked: num, present: num, late: num, excused: num, absent: num, rate, classesTotal: num, classesMarked: num }),
